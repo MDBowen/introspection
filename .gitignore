@@ -1,0 +1,12 @@
+# Virtual environment
+.venv/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Secrets (API keys loaded by python-dotenv)
+.env
+
+# Jupyter
+.ipynb_checkpoints/

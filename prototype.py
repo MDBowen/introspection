@@ -13,8 +13,9 @@ _MODEL_IS_INSTRUCT = False
 _MODEL_HAS_GEMMA_TOKENS = False
 _MODEL_TOKENIZER = None
 
+import hashlib
 import json
-from random import random
+import random
 import shutil
 from pathlib import Path
 
@@ -27,31 +28,36 @@ from types import SimpleNamespace
 ARGS = SimpleNamespace(
     # Model loading
     model="Qwen/Qwen2.5-0.5B",      # original: "gemma3_27b_pt"; not in MODEL_NAME_MAP, so the HF path is used as-is
-    device="cuda",
-    dtype="bfloat16",
-    quantization=None,              # None, "8bit" or "4bit"
+    # SMOKE TEST settings: values marked "real:" are what to restore for an actual run.
+    device="cpu",                   # real: "cuda" (no GPU visible in WSL yet)
+    dtype="float32",                # real: "bfloat16"
+    quantization=None,              # None, "8bit" or "4bit" (bitsandbytes needs a GPU)
     output_dir="analysis/03f_dpo_mechanism_ablation",
     tasks=None,
 
     # LoRA
-    lora_rank=64,
-    lora_alpha=128,
+    lora_rank=8,                    # real: 64
+    lora_alpha=16,                  # real: 128
 
     # Optimisation
-    lr=1e-5,
+    lr=1e-4,                        # real: 1e-5 (raised so the loss visibly moves in a few steps)
     epochs=1,
     train_batch_size=1,
-    gradient_accumulation=8,        # effective batch size = 1 * 8 = 8
-    max_seq_len=2048,
+    gradient_accumulation=2,        # real: 8 (effective batch = train_batch_size * this)
+    max_seq_len=512,                # real: 2048
 
     # DPO
     dpo_beta=0.1,                   # strength of the implicit KL constraint
     kl_lambda=0.1,
+    n_dpo_examples=20,              # real: larger (0 = all); 20 -> 18 train / 2 test
 
     # Mid-training introspection eval (0 = off)
     eval_introspection_every=0,
     layer_idx=14,                   # original 37 was for Gemma 3 27B (62 layers); Qwen2.5-0.5B has 24, ~60% depth = 14
     strength=4.0,
+
+    # Reproducibility: seeds the DPO subsample and the train/test split
+    seed=0,
 
     # Checkpointing
     resume_from=None,
@@ -60,7 +66,7 @@ ARGS = SimpleNamespace(
 )
 
 
-from ast import Dict, List
+from typing import Dict, List
 from tqdm import tqdm
 
 from src.model_utils import MODEL_NAME_MAP
@@ -133,7 +139,7 @@ def _format_base_model_prompt(bos_token: str, user_text: str) -> str:
 def _compute_dpo_logprobs(model, input_ids, labels, attention_mask):
     """Compute sum of log-probs for completion tokens (where labels != -100)."""
     outputs = model(input_ids=input_ids, attention_mask=attention_mask)
-    logits = outputs.logits
+    logits = outputs.logits.float()
 
     shift_logits = logits[:, :-1, :]
     shift_labels = labels[:, 1:]
@@ -363,17 +369,33 @@ def _train_dpo(model_wrapper, model, tokenizer, train_examples, test_examples,
     margin_value = 1.0
 
     ref_cache_path = adapter_dir / "ref_logprobs_cache.json"
+    ref_fingerprint_path = adapter_dir / "ref_logprobs_cache.fingerprint"
     ref_logprobs_cache = {}
 
+    # The cache is keyed by position in train_examples, so it is only valid for
+    # exactly the same examples in the same order (and the same model).
+    data_fingerprint = hashlib.sha256(json.dumps(
+        [args.model, args.max_seq_len]
+        + [[ex["formatted_prompt"], ex["chosen"], ex["rejected"]] for ex in train_examples]
+    ).encode()).hexdigest()
+    cache_is_valid = (
+        ref_cache_path.exists()
+        and ref_fingerprint_path.exists()
+        and ref_fingerprint_path.read_text().strip() == data_fingerprint
+    )
 
     if no_ref:
         print(f"\n  No-reference mode: skipping ref logprob computation")
-    elif ref_cache_path.exists() and not getattr(args, 'overwrite', False):
+    elif cache_is_valid and not getattr(args, 'overwrite', False):
         with open(ref_cache_path) as f:
             raw = json.load(f)
         ref_logprobs_cache = {int(k): tuple(v) for k, v in raw.items()}
         print(f"\n  Loaded cached reference logprobs ({len(ref_logprobs_cache)} examples)")
     else:
+        if ref_cache_path.exists():
+            print(f"\n  Reference logprob cache does not match the current train data; recomputing")
+        # Invalidate until the new cache is complete
+        ref_fingerprint_path.unlink(missing_ok=True)
         print(f"\n  Pre-computing reference logprobs for {len(train_examples)} train examples...")
         model.eval()
         model.disable_adapter_layers()
@@ -411,6 +433,7 @@ def _train_dpo(model_wrapper, model, tokenizer, train_examples, test_examples,
 
         with open(ref_cache_path, 'w') as f:
             json.dump({str(k): v for k, v in ref_logprobs_cache.items()}, f)
+        ref_fingerprint_path.write_text(data_fingerprint)
         print(f"  Cached reference logprobs for {len(ref_logprobs_cache)} examples")
 
     # Gradient checkpointing (safe since we don't toggle adapters during training)
@@ -557,6 +580,7 @@ def prepare_data(args):
     """
     # Placeholder: Load or generate your dataset here
     # For example, you might load a JSON file containing training examples
+    random.seed(args.seed)  # same subsample + split every run
     output_dir = Path(args.output_dir)
     data_dir = output_dir / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -613,7 +637,7 @@ def finetune(model_name, dataset):
     args = ARGS
     task_name = "dpo_external"   # _train_dpo's default; also names the data file, as in the original
     output_dir = Path(args.output_dir)
-    data_path = output_dir / "data" / f"task_{task_name}.json"   # same layout as the original repo
+    data_path = output_dir / "data" / "data.json"   # same layout as the original repo
     adapter_dir = Path("./adapter")
     adapter_dir.mkdir(parents=True, exist_ok=True)
 
@@ -633,11 +657,11 @@ def finetune(model_name, dataset):
     if len(train_examples) == 0:
         print(f"  No training examples, uh ok.")
     
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    dtype = torch.float16 if device == "cuda" else torch.float32
-    quantization = "4bit" # other options: None, "8bit", "16bit", "32bit"
+    device = args.device
+    dtype = args.dtype
+    quantization = args.quantization  # other options: None, "8bit", "16bit", "32bit"
 
-    model_wrapper = load_model(model_name, device = device, dtype = "float16", quantization = quantization)
+    model_wrapper = load_model(model_name, device = device, dtype = dtype, quantization = quantization)
     model = model_wrapper.model
     tokenizer = model_wrapper.tokenizer
     if tokenizer.pad_token is None:
@@ -645,7 +669,7 @@ def finetune(model_name, dataset):
 
     #base adapter??
     # For full training versions, original repo has an eval introspection function, but we will skip that for now.
-    base_adapter = getattr(ARGS, 'base_adapter', None)
+    base_adapter = getattr(args, 'base_adapter', None)
     if base_adapter:
         from peft import PeftModel as _PeftModel
         print(f"\n  Merging base adapter: {base_adapter}")
@@ -710,9 +734,9 @@ def run_experiment(model, concept, dataset, num_epochs=1):
     """
 
     # Fine tune a model on the dataset with the concept injected
-    model = ARGS.model
-    
-    finetune(model, dataset)   # finetune currently loads its own data from ARGS.output_dir
+    model_name = ARGS.model
+    prepare_data(ARGS)  # prepare_data currently loads its own data from ARGS.output_dir
+    finetune(model_name, dataset)   # finetune currently loads its own data from ARGS.output_dir
 
     # train_with_lora(model,
     # tokenizer,

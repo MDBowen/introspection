@@ -20,3 +20,4 @@ scipy
 safetensors
 huggingface_hub
 networkx
+peft

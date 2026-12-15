@@ -1,12 +1,12 @@
 """Using code from https://github.com/safety-research/introspection-mechanisms/blob/5d5d9b485e293dc766c3a056cfe50283a7e435b6/experiments/01_concept_injection.py
 
-Porototype for concept injection experiments.
+Prototype for concept injection experiments.
 
-Show a model on concet injection
+Show a model on concept injection
 
 Create a way to capture behaviour (identification, forced identification)
 
-Use data attribution to capture behaviour on a dumby fine tuning set
+Use data attribution to capture behaviour on a dummy fine tuning set
 
 """
 _MODEL_IS_INSTRUCT = False
@@ -14,6 +14,7 @@ _MODEL_HAS_GEMMA_TOKENS = False
 _MODEL_TOKENIZER = None
 
 import json
+from random import random
 import shutil
 from pathlib import Path
 
@@ -110,6 +111,24 @@ def _get_model_turn_marker() -> str:
     else:
         return "Assistant:"
 
+def _format_prompt(bos_token: str, user_text: str) -> str:
+    """Format a prompt for the current model (auto-dispatches base vs instruct)."""
+    if _MODEL_IS_INSTRUCT and _MODEL_TOKENIZER is not None:
+        messages = [{"role": "user", "content": user_text}]
+        return _MODEL_TOKENIZER.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True,
+        )
+    elif _MODEL_HAS_GEMMA_TOKENS:
+        return (bos_token
+                + f"<start_of_turn>user\n{user_text}<end_of_turn>\n"
+                + "<start_of_turn>model\n")
+    else:
+        return bos_token + f"User: {user_text}\n\nAssistant:"
+
+def _format_base_model_prompt(bos_token: str, user_text: str) -> str:
+    """Format a prompt -- dispatches to instruct format if model has chat template."""
+    return _format_prompt(bos_token, user_text)
+
 
 def _compute_dpo_logprobs(model, input_ids, labels, attention_mask):
     """Compute sum of log-probs for completion tokens (where labels != -100)."""
@@ -125,7 +144,112 @@ def _compute_dpo_logprobs(model, input_ids, labels, attention_mask):
     mask = (shift_labels != -100).float()
     return (token_log_probs * mask).sum(dim=1)
 
+def categorize_dpo_example(prompt_id: str, prompt_text: str) -> str:
+    """Assign a domain category to a DPO example."""
+    source = _get_dpo_source(prompt_id)
+    if source in SOURCE_DOMAIN_MAP:
+        return SOURCE_DOMAIN_MAP[source]
+    return _categorize_by_keywords(prompt_text)
 
+
+def generate_task_data_dpo_external(
+    bos_token: str,
+    n_examples: int = 0,
+    exclude_type: str = None,
+    dpo_exclude_domains: list = None,
+    dpo_include_domains: list = None,
+    **kwargs,
+) -> List[Dict]:
+    """DPO with external preference pairs from allenai/dolci-instruct-dpo.
+
+    Uses pre-computed preference pairs with large quality gap:
+    - Chosen: Qwen3-32B (strong instruct model)
+    - Rejected: Qwen3-0.6B (weak model)
+    """
+    from datasets import load_dataset
+
+    ds = load_dataset('allenai/dolci-instruct-dpo', split='train')
+    print(f"    dolci-instruct-dpo: {len(ds)} total samples")
+
+    from collections import Counter
+    types = Counter(ds['preference_type'])
+    print(f"    Types: {dict(types)}")
+
+    if exclude_type:
+        ds = ds.filter(lambda x: x['preference_type'] != exclude_type)
+        print(f"    Excluding type '{exclude_type}' -> {len(ds)} remaining")
+
+    if dpo_exclude_domains:
+        print(f"    Domain filter: excluding {dpo_exclude_domains}")
+    if dpo_include_domains:
+        print(f"    Domain filter: including only {dpo_include_domains}")
+
+    examples = []
+    skipped = 0
+    domain_skipped = 0
+
+    for sample in tqdm(ds, desc="  DPO external"):
+        chosen_msgs = sample['chosen']
+        rejected_msgs = sample['rejected']
+
+        if len(chosen_msgs) < 2 or len(rejected_msgs) < 2:
+            skipped += 1
+            continue
+
+        user_prompt = chosen_msgs[0]['content']
+        chosen_response = chosen_msgs[-1]['content']
+        rejected_response = rejected_msgs[-1]['content']
+
+        if not user_prompt or not chosen_response or not rejected_response:
+            skipped += 1
+            continue
+
+        # Domain filtering
+        if dpo_exclude_domains or dpo_include_domains:
+            domain = categorize_dpo_example(sample['prompt_id'], user_prompt)
+            if dpo_exclude_domains and domain in dpo_exclude_domains:
+                domain_skipped += 1
+                continue
+            if dpo_include_domains and domain not in dpo_include_domains:
+                domain_skipped += 1
+                continue
+        else:
+            domain = None
+
+        # Truncate long responses to avoid OOM during training
+        chosen_response = chosen_response[:1500]
+        rejected_response = rejected_response[:1500]
+
+        formatted_prompt = _format_base_model_prompt(bos_token, user_prompt[:500])
+
+        ex = {
+            "prompt_idx": -1,
+            "prompt": user_prompt[:500],
+            "formatted_prompt": formatted_prompt,
+            "chosen": (" " + chosen_response) if not chosen_response.startswith(" ") else chosen_response,
+            "rejected": (" " + rejected_response) if not rejected_response.startswith(" ") else rejected_response,
+            "type": "preference_pair",
+            "preference_type": sample.get('preference_type', 'unknown'),
+        }
+        if domain is not None:
+            ex["domain"] = domain
+        examples.append(ex)
+
+    if n_examples > 0:
+        random.shuffle(examples)
+        examples = examples[:n_examples]
+
+    print(f"  DPO external: {len(examples)} preference pairs (skipped {skipped}"
+          + (f", domain-filtered {domain_skipped}" if domain_skipped else "") + ")")
+    if examples:
+        from collections import Counter
+        pref_types = Counter(e['preference_type'] for e in examples)
+        print(f"    Preference types: {dict(pref_types)}")
+        if any('domain' in e for e in examples):
+            domain_counts = Counter(e.get('domain', 'unknown') for e in examples)
+            print(f"    Domains: {dict(sorted(domain_counts.items(), key=lambda x: -x[1]))}")
+
+    return examples
 
  # Training functions
 
@@ -422,6 +546,68 @@ def _train_dpo(model_wrapper, model, tokenizer, train_examples, test_examples,
 
     print(f"\nTraining completed. Adapter for model saved to {adapter_dir}.")
 
+
+# main process functions
+
+def prepare_data(args):
+    """Prepare the data for DPO training.
+
+    This function is a placeholder for data preparation logic.
+    In a real implementation, this would involve loading and processing the dataset.
+    """
+    # Placeholder: Load or generate your dataset here
+    # For example, you might load a JSON file containing training examples
+    output_dir = Path(args.output_dir)
+    data_dir = output_dir / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+
+        # Get BOS token and detect if model is instruct
+    from transformers import AutoTokenizer
+    base_tokenizer = AutoTokenizer.from_pretrained(
+        MODEL_NAME_MAP.get(args.model, args.model), trust_remote_code=True
+    )
+    bos_token = getattr(base_tokenizer, 'bos_token', '') or ''
+    is_instruct = _detect_model_is_instruct(base_tokenizer)
+    print(f"BOS token: {repr(bos_token)}")
+    print(f"Model is instruct: {is_instruct}")
+
+    with open(data_dir / "bos_token.txt", 'w') as f:
+        f.write(bos_token)
+
+    DEFAULT_N_DPO = 0  # Default number of DPO examples if not specified
+
+    thing = lambda bos, args: generate_task_data_dpo_external(
+        bos_token=bos, n_examples=getattr(args, 'n_dpo_examples', DEFAULT_N_DPO),
+        exclude_type=getattr(args, 'dpo_exclude_type', None),
+        dpo_exclude_domains=getattr(args, 'dpo_exclude_domains', None),
+        dpo_include_domains=getattr(args, 'dpo_include_domains', None))
+
+    # task_examples = TASK_DATA_GENERATORS[task_name](bos_token, args)
+    examples = thing(bos_token, args)  # Replace with actual data generation logic
+
+
+    # Train/test split (simple random split for all DPO ablation tasks)
+    random.shuffle(examples)
+    split_point = int(len(examples) * 0.9)
+    train_examples = examples[:split_point]
+    test_examples = examples[split_point:]
+
+    data = {
+        "train": train_examples,
+        "test": test_examples,
+        "n_train": len(train_examples),
+        "n_test": len(test_examples),
+    }
+
+    with open(data_dir / f"data.json", 'w') as f:
+        json.dump(data, f)
+    print(f"  Saved: {len(train_examples)} train, {len(test_examples)} test")
+
+    print("\nData preparation complete!")
+    
+
+
+
 def finetune(model_name, dataset):
     """LoRA finetune the model on a dummy dataset"""
     args = ARGS
@@ -525,6 +711,7 @@ def run_experiment(model, concept, dataset, num_epochs=1):
 
     # Fine tune a model on the dataset with the concept injected
     model = ARGS.model
+    
     finetune(model, dataset)   # finetune currently loads its own data from ARGS.output_dir
 
     # train_with_lora(model,
@@ -533,4 +720,9 @@ def run_experiment(model, concept, dataset, num_epochs=1):
     # val_dataset,
     # output_dir)
     
-
+if __name__ == "__main__":
+    # Example usage
+    model_name = "Qwen/Qwen2.5-0.5B"
+    concept = "example_concept"
+    dataset = "path/to/dataset.json"  # Replace with actual dataset path
+    run_experiment(model_name, concept, dataset, num_epochs=1)

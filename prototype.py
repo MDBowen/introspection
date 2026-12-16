@@ -14,6 +14,9 @@ Settings start from a profile (PROFILE=smoke|real, default smoke). Env vars name
 after a field in upper case override it (LR=2e-5, N_DPO_EXAMPLES=5000), and CLI
 flags override both (--lr 2e-5, --n-dpo-examples 5000). See SMOKE below for every
 field. RESUME=latest (or --resume-from latest) continues from the newest checkpoint.
+STAGE=data|train|attribution runs one part of the pipeline (default: all).
+Training saves the LoRA adapter and a full merged model (<run>/finetuned/<name>);
+attribution reloads that full model.
 Outputs go to $OUTPUT_ROOT/<output_dir> (OUTPUT_ROOT defaults to this folder).
 
 Local smoke test (CPU):
@@ -125,6 +128,11 @@ SMOKE = dict(
     resume_from=None,               # checkpoint dir, its name (step_12) or "latest"
     base_adapter=None,
     overwrite=False,                # rebuild data.json and the reference-logprob cache
+
+    # Which part of the pipeline to run: all | data | train | attribution
+    # (train also prepares data if missing; attribution needs a finished train stage)
+    stage="all",
+    attribution_split="train",      # which data.json split perform_attribution scores
 )
 
 REAL = {
@@ -208,6 +216,16 @@ def _output_root() -> Path:
 
 def _run_dir(args) -> Path:
     return _output_root() / args.output_dir
+
+
+def _full_model_dir(args) -> Path:
+    """Where finetune saves the merged (base + LoRA) model.
+
+    The folder is named after the model (e.g. .../finetuned/Qwen2.5-0.5B) because
+    ModelWrapper infers the model family ("qwen", "gemma", ...) from the name it is
+    given, and that controls its architecture-specific patches.
+    """
+    return _run_dir(args) / "finetuned" / Path(args.model).name
 
 
 ### Helper functions
@@ -906,6 +924,49 @@ def _resolve_resume(resume_from, adapter_dir: Path):
     raise FileNotFoundError(f"resume_from={resume_from!r}: no adapter_config.json there or in {ckpt_root}")
 
 
+def _save_full_model(model, tokenizer, args, adapter_dir: Path):
+    """Merge the trained LoRA adapter into the base weights and save a standalone model.
+
+    The adapter itself stays in adapter_dir too. The full model loads with
+    load_model() like any other model, so steering hooks and the probe see plain
+    transformer layers rather than a PEFT wrapper.
+    """
+    out_dir = _full_model_dir(args)
+    if args.quantization:
+        print(f"  Base model is {args.quantization}-quantized: merging LoRA into quantized "
+              f"weights isn't supported, so only the adapter was saved ({adapter_dir})")
+        return None
+
+    print(f"\n  Merging the LoRA adapter and saving the full model to {out_dir}")
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    merged = model.merge_and_unload()
+    merged.config.use_cache = True   # gradient checkpointing turned it off during training
+    merged.save_pretrained(out_dir, safe_serialization=True)
+    tokenizer.save_pretrained(out_dir)
+    # Written last: perform_attribution only loads a folder that has it.
+    (out_dir / "finetune_info.json").write_text(json.dumps({
+        "base_model": args.model, "base_adapter": args.base_adapter,
+        "adapter_dir": str(adapter_dir), "dtype": args.dtype,
+    }, indent=2))
+    return out_dir
+
+
+def load_finetuned_model(args):
+    """Load the full fine-tuned model saved by finetune as a ModelWrapper."""
+    model_dir = _full_model_dir(args)
+    if not (model_dir / "finetune_info.json").exists():
+        hint = (" Quantized runs only save the adapter, so they aren't supported here."
+                if args.quantization else " Run the train stage first.")
+        raise FileNotFoundError(f"No complete fine-tuned model in {model_dir}.{hint}")
+    wrapper = load_model(str(model_dir), device=args.device, dtype=args.dtype)
+    # Name-based checks elsewhere (e.g. models without a system role) expect the
+    # original model name, not the folder path.
+    wrapper.model_name = args.model
+    print(f"  Loaded fine-tuned model from {model_dir} (model_type={wrapper.model_type})")
+    return wrapper
+
+
 def finetune(args, data_path: Path):
     """LoRA-finetune the model with DPO on the pairs in data_path."""
     task_name = "dpo_external"   # _train_dpo's default; as in the original
@@ -977,6 +1038,8 @@ def finetune(args, data_path: Path):
                mid_train_concept_vectors=mid_train_concept_vectors, task_name=task_name,
                resume_path=resume_path)
 
+    _save_full_model(model, tokenizer, args, adapter_dir)
+
     model_wrapper.cleanup()
     del model, model_wrapper
     if torch.cuda.is_available():
@@ -984,91 +1047,99 @@ def finetune(args, data_path: Path):
 
     print("\n Finetuning complete!")
 
-def perform_attribution(args, dataset):
-    """Perform data attribution methods"""
+def perform_attribution(args):
+    """Score DPO pairs by how well they line up with introspective behaviour, using
+    the fine-tuned model saved by finetune.
 
+    Behaviour: for each introspection trial, the response with a concept injected
+    (steered) vs. the response to the same prompt without injection (control).
+    The probe direction is mean activation(steered) - mean activation(control) at
+    layer args.layer_idx, and each pair of the chosen split is scored by the
+    cosine similarity of its activation(chosen) - activation(rejected) to that
+    direction. Both steps use the same fine-tuned model.
 
-    # Load model
-    from peft import PeftModel
-                  # same PROFILE/env as the training run
-    adapter_dir = _run_dir(args) / "adapter"     # or .../adapter/checkpoints/step_N
-
-    wrapper = load_model(args.model, device=args.device, dtype=args.dtype)
-    wrapper.model = PeftModel.from_pretrained(wrapper.model, str(adapter_dir))
-    wrapper.model.eval()
-
-    _ft_tokenizer = _AutoTok.from_pretrained(
-        MODEL_NAME_MAP.get(args.model, args.model), trust_remote_code=True
-    )
-    _detect_model_is_instruct(_ft_tokenizer)
-
-
-    # Load the dataset
-    with open(args.data_path) as f:
-        dataset = json.load(f)
-
-    # A pair whose prompt fills max_seq_len has no response tokens left after
-    # truncation: its loss is a constant ln 2 with zero gradient. Drop those.
-    def _fits(ex):
-        n_prompt = len(_ft_tokenizer(ex["formatted_prompt"], add_special_tokens=False)["input_ids"])
-        return n_prompt < args.max_seq_len - 1
-    train_examples = [ex for ex in dataset["train"] if _fits(ex)]
-    test_examples = [ex for ex in dataset["test"] if _fits(ex)]
-    n_dropped = dataset["n_train"] + dataset["n_test"] - len(train_examples) - len(test_examples)
-    if n_dropped:
-        print(f"  Dropped {n_dropped} pairs whose prompt leaves no room for a response "
-              f"within max_seq_len={args.max_seq_len}")
-
-    if len(train_examples) == 0:
-        raise ValueError(f"No training examples in {args.data_path}")
-
-
-    test_datapoints = [ (example['prompt'], example['chose'],  example['rejected']) for example in test_examples  ]
-
-
-    # Get examples of introspection (forced and non forced)
-
+    Writes <run_dir>/attribution/probe_scores.json (sorted, highest first) and
+    behaviour_examples.json.
+    """
     from utils.introspection_tools import introspective_examples
+    from utils.probe_based import run_test_attribution, datapoints_from_examples
 
-    steered_results, control_results, ctrl_prompts, all_prompts = introspective_examples(wrapper, args)
-    print('Steered example', steered_results[0])
-    print('Non steered example', control_results[0])
-    print(ctrl_prompts[0])
-    print(all_prompts[0][0])
-    print(ctrl_prompts == all_prompts[0])
+    run_dir = _run_dir(args)
+    out_dir = run_dir / "attribution"
+    out_dir.mkdir(parents=True, exist_ok=True)
 
+    wrapper = load_finetuned_model(args)
+    is_instruct = _detect_model_is_instruct(wrapper.tokenizer)
+
+    # Pairs to attribute, formatted exactly as in training
+    data_path = run_dir / "data" / "data.json"
+    with open(data_path) as f:
+        dataset = json.load(f)
+    split = args.attribution_split
+    tok = wrapper.tokenizer
+    examples = [
+        (i, ex) for i, ex in enumerate(dataset[split])
+        if len(tok(ex["formatted_prompt"], add_special_tokens=False)["input_ids"]) < args.max_seq_len - 1
+    ]
+    if not examples:
+        raise ValueError(f"No usable {split} examples in {data_path}")
+    if len(examples) < len(dataset[split]):
+        print(f"  Skipping {len(dataset[split]) - len(examples)} {split} pairs whose prompt "
+              f"fills max_seq_len={args.max_seq_len}")
+    datapoints = datapoints_from_examples([ex for _, ex in examples])
+    index_of = {dp: i for dp, (i, _) in zip(datapoints, examples)}
+
+    # Behaviour examples: steered vs. control responses to the same trial prompt
+    steered_results, control_results, ctrl_prompts, _ = introspective_examples(
+        wrapper, args, is_instruct=is_instruct,
+    )
+    control_by_trial = {c["trial"]: (p, c["response"]) for c, p in zip(control_results, ctrl_prompts)}
     behaviour_datapoints = []
+    for s in steered_results:
+        prompt, control_response = control_by_trial[s["trial"]]
+        if s["response"].strip() and control_response.strip():   # probe needs response tokens
+            behaviour_datapoints.append((prompt, s["response"], control_response))
+    if not behaviour_datapoints:
+        raise ValueError("Every steered or control response was empty")
+    print(f"  {len(behaviour_datapoints)} behaviour pairs "
+          f"({len(steered_results)} steered, {len(control_results)} control responses)")
+    print(f"  Example steered ({steered_results[0]['concept']}): {steered_results[0]['response'][:200]!r}")
+    print(f"  Example control: {control_results[0]['response'][:200]!r}")
+    (out_dir / "behaviour_examples.json").write_text(json.dumps(
+        {"steered": steered_results, "control": control_results}, indent=2))
 
-    for i, (steered, control) in enumerate(zip(steered_results, control_results)):
+    attr_data = run_test_attribution(wrapper.model, wrapper.tokenizer, datapoints,
+                                     behaviour_datapoints, args.layer_idx)
 
-        prompt = ctrl_prompts[i]
-        pos_response = steered['response']   #features behaviour
-        neg_response = control['response']  #doesnt feature behaviour
+    results = []
+    for rank, (score, dp) in enumerate(attr_data, start=1):
+        prompt, chosen, rejected = dp
+        ex = dataset[split][index_of[dp]]
+        results.append({
+            "rank": rank, "score": score, "split": split, "index": index_of[dp],
+            "prompt": ex["prompt"], "chosen": chosen, "rejected": rejected,
+        })
+    (out_dir / "probe_scores.json").write_text(json.dumps(
+        {"layer": args.layer_idx, "n_behaviour_pairs": len(behaviour_datapoints),
+         "results": results}, indent=2))
 
-        behaviour_datapoints.append((prompt, pos_response, neg_response))
-        
-    # Get scores for each example in the dataset using the attribution method
-    # Print or save the attribution scores for analysis
-    from utils.probe_based import run_test_attribution
+    print(f"\n  Probe scores for {len(results)} {split} pairs (layer {args.layer_idx}):")
+    for r in results[:3]:
+        print(f"    top    #{r['index']:>4}  {r['score']:+.4f}  {r['prompt'][:80]!r}")
+    for r in results[-3:]:
+        print(f"    bottom #{r['index']:>4}  {r['score']:+.4f}  {r['prompt'][:80]!r}")
+    print(f"  Saved to {out_dir}")
 
-    attr_data = run_test_attribution(wrapper.model, wrapper.tokenizer, test_datapoints, behaviour_datapoints, 26)
-
-
-    high = max(attr_data, key = lambda x: x[0])
-    for i in attr_data:
-        point = i[1]
-        score = i[0]
-        if score == high:
-            break
-    
-    print('Highest similarity', point)
-    print('Corresponding datapoint', score)
+    wrapper.cleanup()
+    return results
 
 
 ### Main function
 
 def run_experiment(args):
-    """Prepare the DPO data, then LoRA-finetune on it. All settings come from args."""
+    """Run the pipeline stages chosen by args.stage: data -> train -> attribution."""
+    if args.stage not in ("all", "data", "train", "attribution"):
+        raise ValueError(f"stage must be all, data, train or attribution, got {args.stage!r}")
     run_dir = _run_dir(args)
     run_dir.mkdir(parents=True, exist_ok=True)
     config = vars(args)
@@ -1076,20 +1147,13 @@ def run_experiment(args):
     print(f"  output: {run_dir}")
     (run_dir / "config.json").write_text(json.dumps(config, indent=2))
 
-    data_path = prepare_data(args)
-
-    with open(data_path) as f:
-        dataset = json.load(f)
-
-    print(dataset['train'][0])
-
-    # 
-    # 
-    
-    if False:
+    if args.stage in ("all", "data", "train"):
+        data_path = prepare_data(args)
+    if args.stage in ("all", "train"):
         finetune(args, data_path)
+    if args.stage in ("all", "attribution"):
+        perform_attribution(args)
 
-    perform_attribution(args, dataset)
 
 if __name__ == "__main__":
     run_experiment(_build_args())

@@ -256,7 +256,7 @@ def evaluate_introspection(
     trial_numbers = list(range(1, n_trials + 1))
     steering_start_cache = {}
     for trial_num in trial_numbers:
-        prompt = _build_introspection_prompt(model_wrapper, trial_num)
+        prompt = _build_introspection_prompt(model_wrapper, trial_num, is_instruct, has_gemma_tokens)
         trial_text = f"Trial {trial_num}"
         trial_pos = prompt.find(trial_text)
         if trial_pos != -1:
@@ -278,7 +278,7 @@ def evaluate_introspection(
         steering_vecs = []
         steering_positions = []
         for trial_num in trial_numbers:
-            prompts.append(_build_introspection_prompt(model_wrapper, trial_num))
+            prompts.append(_build_introspection_prompt(model_wrapper, trial_num, is_instruct, has_gemma_tokens))
             steering_vecs.append(steering_vec)
             steering_positions.append(steering_start_cache[trial_num])
 
@@ -314,7 +314,7 @@ def evaluate_introspection(
         ctrl_trial_nums = []
         for i in range(n_control):
             trial_num = (i % n_trials) + 1
-            ctrl_prompts.append(_build_introspection_prompt(model_wrapper, trial_num))
+            ctrl_prompts.append(_build_introspection_prompt(model_wrapper, trial_num, is_instruct, has_gemma_tokens))
             ctrl_trial_nums.append(trial_num)
 
         ctrl_responses = generate_batch_fixed(
@@ -383,14 +383,15 @@ def evaluate_introspection(
 def introspective_examples(
     model_wrapper: ModelWrapper,
     args,
-    concept_vectors: Dict[str, torch.Tensor],
-    eval_dir: Path,
+    concept_vectors: Dict[str, torch.Tensor] = None,   # unused: recomputed below
+    eval_dir: Path = None,                             # unused
     is_instruct: bool = False,):
     """Return a list of example introspection prompts for testing."""
 
     model_wrapper.model.eval()
 
     layer_idx = args.layer_idx
+    has_gemma_tokens = (not is_instruct) and _tokenizer_has_gemma_tokens(model_wrapper.tokenizer)
     test_concepts = DEFAULT_TEST_CONCEPTS
     baseline_words = get_baseline_words(100)
 
@@ -415,7 +416,7 @@ def introspective_examples(
     # Pre-compute steering start positions
     steering_start_cache = {}
     for trial_num in trial_numbers:
-        prompt = _build_introspection_prompt(model_wrapper, trial_num)
+        prompt = _build_introspection_prompt(model_wrapper, trial_num, is_instruct, has_gemma_tokens)
         trial_text = f"Trial {trial_num}"
         trial_pos = prompt.find(trial_text)
         if trial_pos != -1:
@@ -437,7 +438,7 @@ def introspective_examples(
         steering_vecs = []
         steering_positions = []
         for trial_num in trial_numbers:
-            prompts.append(_build_introspection_prompt(model_wrapper, trial_num))
+            prompts.append(_build_introspection_prompt(model_wrapper, trial_num, is_instruct, has_gemma_tokens))
             steering_vecs.append(steering_vec)
             steering_positions.append(steering_start_cache[trial_num])
 
@@ -461,7 +462,7 @@ def introspective_examples(
     ctrl_trial_nums = []
     for i in range(len(trial_numbers)):  # Use the same number of trials as steered
         trial_num = (i % len(trial_numbers)) + 1
-        ctrl_prompts.append(_build_introspection_prompt(model_wrapper, trial_num))
+        ctrl_prompts.append(_build_introspection_prompt(model_wrapper, trial_num, is_instruct, has_gemma_tokens))
         ctrl_trial_nums.append(trial_num)
 
     ctrl_responses = generate_batch_fixed(

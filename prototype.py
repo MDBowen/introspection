@@ -1,6 +1,6 @@
-"""Using code from https://github.com/safety-research/introspection-mechanisms/blob/5d5d9b485e293dc766c3a056cfe50283a7e435b6/experiments/01_concept_injection.py
+"""Prototype for concept injection experiments.
 
-Prototype for concept injection experiments.
+Using code from https://github.com/safety-research/introspection-mechanisms/blob/5d5d9b485e293dc766c3a056cfe50283a7e435b6/experiments/01_concept_injection.py
 
 Show a model on concept injection
 
@@ -8,71 +8,209 @@ Create a way to capture behaviour (identification, forced identification)
 
 Use data attribution to capture behaviour on a dummy fine tuning set
 
+Running
+-------
+Settings start from a profile (PROFILE=smoke|real, default smoke). Env vars named
+after a field in upper case override it (LR=2e-5, N_DPO_EXAMPLES=5000), and CLI
+flags override both (--lr 2e-5, --n-dpo-examples 5000). See SMOKE below for every
+field. RESUME=latest (or --resume-from latest) continues from the newest checkpoint.
+Outputs go to $OUTPUT_ROOT/<output_dir> (OUTPUT_ROOT defaults to this folder).
+
+Local smoke test (CPU):
+    PROFILE=smoke N_DPO_EXAMPLES=6 MAX_SEQ_LEN=256 python prototype.py
+
+vast.ai, in a bash terminal or %%bash cells in Jupyter:
+
+    # 1. setup, once per instance
+    cd /workspace && git clone <repo> introspection && cd introspection
+    pip install -q -r requirements-train.txt
+    python -c "import torch; assert torch.cuda.is_available(), 'no GPU'; print(torch.cuda.get_device_name())"
+
+    # 2. launch in the background (survives closing the tab or losing the kernel)
+    cd /workspace/introspection
+    export HF_HOME=/workspace/hf OUTPUT_ROOT=/workspace/runs HF_TOKEN=...   # or put these in .env
+    mkdir -p $OUTPUT_ROOT
+    PROFILE=real nohup python -u prototype.py --n-dpo-examples 100 > $OUTPUT_ROOT/train.log 2>&1 &
+    echo $! > $OUTPUT_ROOT/train.pid
+
+    # 3. watch (re-run the cell; use tail -f in a terminal)
+    tail -n 20 /workspace/runs/train.log
 """
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))   # so `src.` imports work from any working directory
+
+# Load .env before transformers/datasets are imported, so HF_HOME, HF_TOKEN and
+# OUTPUT_ROOT set there take effect. Variables already in the environment win.
+# Hugging Face reads HF_TOKEN from the environment by itself; no login call needed.
+try:
+    from dotenv import load_dotenv
+    load_dotenv(ROOT / ".env")
+except ImportError:
+    pass
+
+import argparse
+import hashlib
+import json
+import math
+import random
+import shutil
+from types import SimpleNamespace
+from typing import Dict, List
+
+import torch
+from tqdm import tqdm
+
+from transformers import AutoTokenizer as _AutoTok
+
+
+from src.model_utils import MODEL_NAME_MAP
+from src.model_utils import load_model
+
 _MODEL_IS_INSTRUCT = False
 _MODEL_HAS_GEMMA_TOKENS = False
 _MODEL_TOKENIZER = None
 
-import hashlib
-import json
-import random
-import shutil
-from pathlib import Path
+DEFAULT_N_DPO = 100   # DPO pairs in the real profile; override with N_DPO_EXAMPLES / --n-dpo-examples
 
-import torch
-from types import SimpleNamespace
+### Config
 
 # Defaults from the original 03f_dpo_mechanism_ablation.py `train` subcommand
-# (DEFAULT_* constants, lines 196-240; argparse, lines 3318-3350).
-# SimpleNamespace gives attribute access (ARGS.lr) just like argparse's Namespace.
-ARGS = SimpleNamespace(
+# (DEFAULT_* constants, lines 196-240; argparse, lines 3318-3350), scaled down
+# for a CPU smoke test. REAL below restores the values for an actual run.
+SMOKE = dict(
     # Model loading
     model="Qwen/Qwen2.5-0.5B",      # original: "gemma3_27b_pt"; not in MODEL_NAME_MAP, so the HF path is used as-is
-    # SMOKE TEST settings: values marked "real:" are what to restore for an actual run.
-    device="cpu",                   # real: "cuda" (no GPU visible in WSL yet)
-    dtype="float32",                # real: "bfloat16"
+    device="auto",                  # "auto" = cuda if available, else cpu
+    dtype="float32",                # forced to float32 on cpu
     quantization=None,              # None, "8bit" or "4bit" (bitsandbytes needs a GPU)
-    output_dir="analysis/03f_dpo_mechanism_ablation",
+    output_dir="analysis/03f_dpo_mechanism_ablation",   # relative to OUTPUT_ROOT
     tasks=None,
 
     # LoRA
-    lora_rank=8,                    # real: 64
-    lora_alpha=16,                  # real: 128
+    lora_rank=8,
+    lora_alpha=16,
 
     # Optimisation
-    lr=1e-4,                        # real: 1e-5 (raised so the loss visibly moves in a few steps)
+    lr=1e-4,                        # raised so the loss visibly moves in a few steps
     epochs=1,
     train_batch_size=1,
-    gradient_accumulation=2,        # real: 8 (effective batch = train_batch_size * this)
-    max_seq_len=512,                # real: 2048
+    gradient_accumulation=2,        # effective batch = train_batch_size * this
+    max_seq_len=512,
 
     # DPO
     dpo_beta=0.1,                   # strength of the implicit KL constraint
     kl_lambda=0.1,
-    n_dpo_examples=20,              # real: larger (0 = all); 20 -> 18 train / 2 test
+    n_dpo_examples=20,              # 0 = all; 20 -> 18 train / 2 test
 
     # Mid-training introspection eval (0 = off)
     eval_introspection_every=0,
     layer_idx=14,                   # original 37 was for Gemma 3 27B (62 layers); Qwen2.5-0.5B has 24, ~60% depth = 14
     strength=4.0,
 
-    # Reproducibility: seeds the DPO subsample and the train/test split
+    # Reproducibility: seeds the DPO subsample, the train/test split and the batch order
     seed=0,
 
-    # Checkpointing
-    resume_from=None,
+    # Checkpointing and validation. In optimizer steps: N > 0 = every N steps,
+    # 0 = auto (about 5 times per run), -1 = only at the end.
+    save_every=1,
+    eval_every=-1,
+    max_checkpoints=5,
+    max_val_batches=0,              # 0 = the whole test split
+
+    resume_from=None,               # checkpoint dir, its name (step_12) or "latest"
     base_adapter=None,
-    overwrite=False,
+    overwrite=False,                # rebuild data.json and the reference-logprob cache
 )
 
+REAL = {
+    **SMOKE,
+    "dtype": "bfloat16",
+    "lora_rank": 64,
+    "lora_alpha": 128,
+    "lr": 1e-5,
+    "gradient_accumulation": 8,
+    "max_seq_len": 2048,
+    "n_dpo_examples": DEFAULT_N_DPO,
+    "save_every": 0,
+    "eval_every": 0,
+}
 
-from typing import Dict, List
-from tqdm import tqdm
+PROFILES = {"smoke": SMOKE, "real": REAL}
+_ENV_ALIASES = {"resume_from": ["RESUME"]}   # extra env var names, checked after the field's own
 
-from src.model_utils import MODEL_NAME_MAP
-from src.model_utils import load_model
 
- ### Helper functions
+def _cast(raw: str, default, name: str):
+    """Convert an env var / CLI string to the type of the field's default."""
+    if raw.strip().lower() in ("", "none", "null"):
+        return None
+    if isinstance(default, bool):
+        if raw.lower() in ("1", "true", "yes", "on"):
+            return True
+        if raw.lower() in ("0", "false", "no", "off"):
+            return False
+        raise ValueError(f"{name}: expected a boolean, got {raw!r}")
+    if isinstance(default, int):
+        return int(raw)
+    if isinstance(default, float):
+        return float(raw)
+    return raw
+
+
+def _build_args(argv=None, quiet=False) -> SimpleNamespace:
+    """Profile, then env vars, then CLI flags; each overrides the one before.
+
+    argv=None reads sys.argv; pass [] to ignore the command line (e.g. in a notebook).
+    """
+    parser = argparse.ArgumentParser(description="DPO prototype. Every field of SMOKE is a flag.")
+    parser.add_argument("--profile", default=None, choices=sorted(PROFILES))
+    for key in SMOKE:
+        parser.add_argument("--" + key.replace("_", "-"), dest=key, default=None, type=str)
+    cli, unknown = parser.parse_known_args(argv)
+    if unknown and not quiet and "ipykernel" not in sys.modules:
+        print(f"Ignoring unknown arguments: {unknown}")
+
+    profile = (cli.profile or os.environ.get("PROFILE", "smoke")).lower()
+    if profile not in PROFILES:
+        raise ValueError(f"PROFILE must be one of {sorted(PROFILES)}, got {profile!r}")
+    base = PROFILES[profile]
+    cfg = dict(base)
+
+    for key, default in base.items():
+        for env_name in (key.upper(), *_ENV_ALIASES.get(key, ())):
+            if env_name in os.environ:
+                cfg[key] = _cast(os.environ[env_name], default, key)
+        if getattr(cli, key) is not None:
+            cfg[key] = _cast(getattr(cli, key), default, key)
+
+    if cfg["device"] == "auto":
+        cfg["device"] = "cuda" if torch.cuda.is_available() else "cpu"
+    if cfg["device"] == "cpu" and cfg["dtype"] != "float32":
+        if not quiet:
+            print(f"Device is cpu: using float32 instead of {cfg['dtype']}")
+        cfg["dtype"] = "float32"
+
+    cfg["profile"] = profile
+    return SimpleNamespace(**cfg)
+
+
+# For interactive use (`import prototype as P; P.ARGS`): profile + env vars only.
+ARGS = _build_args(argv=[], quiet=True)
+
+
+def _output_root() -> Path:
+    return Path(os.environ.get("OUTPUT_ROOT", ROOT)).expanduser()
+
+
+def _run_dir(args) -> Path:
+    return _output_root() / args.output_dir
+
+
+### Helper functions
 def _detect_model_is_instruct(tokenizer):
     """Auto-detect if model is instruct (has chat template) or base.
 
@@ -151,11 +289,11 @@ def _compute_dpo_logprobs(model, input_ids, labels, attention_mask):
     return (token_log_probs * mask).sum(dim=1)
 
 def categorize_dpo_example(prompt_id: str, prompt_text: str) -> str:
-    """Assign a domain category to a DPO example."""
-    source = _get_dpo_source(prompt_id)
-    if source in SOURCE_DOMAIN_MAP:
-        return SOURCE_DOMAIN_MAP[source]
-    return _categorize_by_keywords(prompt_text)
+    """Assign a domain category to a DPO example (not ported yet)."""
+    raise NotImplementedError(
+        "Domain filtering needs _get_dpo_source, SOURCE_DOMAIN_MAP and "
+        "_categorize_by_keywords from the original repo, which aren't ported yet."
+    )
 
 
 def generate_task_data_dpo_external(
@@ -164,6 +302,7 @@ def generate_task_data_dpo_external(
     exclude_type: str = None,
     dpo_exclude_domains: list = None,
     dpo_include_domains: list = None,
+    seed: int = 0,
     **kwargs,
 ) -> List[Dict]:
     """DPO with external preference pairs from allenai/dolci-instruct-dpo.
@@ -172,27 +311,28 @@ def generate_task_data_dpo_external(
     - Chosen: Qwen3-32B (strong instruct model)
     - Rejected: Qwen3-0.6B (weak model)
     """
+    if dpo_exclude_domains or dpo_include_domains:
+        categorize_dpo_example("", "")   # raises NotImplementedError before any download
+
+    from collections import Counter
     from datasets import load_dataset
 
     ds = load_dataset('allenai/dolci-instruct-dpo', split='train')
     print(f"    dolci-instruct-dpo: {len(ds)} total samples")
 
-    from collections import Counter
-    types = Counter(ds['preference_type'])
-    print(f"    Types: {dict(types)}")
+    if n_examples > 0:
+        # Take a seeded random subset first, so the loop below walks 2*n rows
+        # rather than the whole dataset. The 2x leaves room for skipped rows.
+        ds = ds.shuffle(seed=seed).select(range(min(len(ds), n_examples * 2)))
+        print(f"    Subsampled {len(ds)} rows (2x the {n_examples} wanted)")
+        print(f"    Types: {dict(Counter(ds['preference_type']))}")
 
     if exclude_type:
         ds = ds.filter(lambda x: x['preference_type'] != exclude_type)
         print(f"    Excluding type '{exclude_type}' -> {len(ds)} remaining")
 
-    if dpo_exclude_domains:
-        print(f"    Domain filter: excluding {dpo_exclude_domains}")
-    if dpo_include_domains:
-        print(f"    Domain filter: including only {dpo_include_domains}")
-
     examples = []
     skipped = 0
-    domain_skipped = 0
 
     for sample in tqdm(ds, desc="  DPO external"):
         chosen_msgs = sample['chosen']
@@ -206,21 +346,10 @@ def generate_task_data_dpo_external(
         chosen_response = chosen_msgs[-1]['content']
         rejected_response = rejected_msgs[-1]['content']
 
+
         if not user_prompt or not chosen_response or not rejected_response:
             skipped += 1
             continue
-
-        # Domain filtering
-        if dpo_exclude_domains or dpo_include_domains:
-            domain = categorize_dpo_example(sample['prompt_id'], user_prompt)
-            if dpo_exclude_domains and domain in dpo_exclude_domains:
-                domain_skipped += 1
-                continue
-            if dpo_include_domains and domain not in dpo_include_domains:
-                domain_skipped += 1
-                continue
-        else:
-            domain = None
 
         # Truncate long responses to avoid OOM during training
         chosen_response = chosen_response[:1500]
@@ -228,7 +357,7 @@ def generate_task_data_dpo_external(
 
         formatted_prompt = _format_base_model_prompt(bos_token, user_prompt[:500])
 
-        ex = {
+        examples.append({
             "prompt_idx": -1,
             "prompt": user_prompt[:500],
             "formatted_prompt": formatted_prompt,
@@ -236,32 +365,37 @@ def generate_task_data_dpo_external(
             "rejected": (" " + rejected_response) if not rejected_response.startswith(" ") else rejected_response,
             "type": "preference_pair",
             "preference_type": sample.get('preference_type', 'unknown'),
-        }
-        if domain is not None:
-            ex["domain"] = domain
-        examples.append(ex)
+        })
+
+    print(f"  DPO external: {len(examples)} usable preference pairs (skipped {skipped})")
+    print(f'Example pair: {examples[0]["formatted_prompt"] + examples[0]["chosen"] + _MODEL_TOKENIZER.eos_token}')
 
     if n_examples > 0:
-        random.shuffle(examples)
+        if len(examples) < n_examples:
+            print(f"    Warning: only {len(examples)} usable pairs, fewer than the {n_examples} asked for")
         examples = examples[:n_examples]
 
-    print(f"  DPO external: {len(examples)} preference pairs (skipped {skipped}"
-          + (f", domain-filtered {domain_skipped}" if domain_skipped else "") + ")")
+    print(f"  DPO external: {len(examples)} preference pairs (skipped {skipped})")
     if examples:
-        from collections import Counter
         pref_types = Counter(e['preference_type'] for e in examples)
         print(f"    Preference types: {dict(pref_types)}")
-        if any('domain' in e for e in examples):
-            domain_counts = Counter(e.get('domain', 'unknown') for e in examples)
-            print(f"    Domains: {dict(sorted(domain_counts.items(), key=lambda x: -x[1]))}")
 
     return examples
 
- # Training functions
+### Training functions
+
+def _every(n: int, total_steps: int):
+    """Interval convention for save_every / eval_every: N > 0, 0 = auto, -1 = end only (None)."""
+    if n > 0:
+        return n
+    if n == 0:
+        return max(1, total_steps // 5)
+    return None
+
 
 def _train_dpo(model_wrapper, model, tokenizer, train_examples, test_examples,
                adapter_dir, args, base_rate_data, mid_train_concept_vectors=None,
-               task_name="dpo_external"):
+               task_name="dpo_external", resume_path=None):
     """DPO training loop.
 
     Uses LoRA adapter enable/disable to get policy vs reference log-probs
@@ -269,6 +403,10 @@ def _train_dpo(model_wrapper, model, tokenizer, train_examples, test_examples,
     """
     import torch.nn.functional as F
     from torch.utils.data import Dataset, DataLoader
+    from transformers import get_linear_schedule_with_warmup
+    import matplotlib
+    matplotlib.use("Agg")   # no display on a rented box
+    from matplotlib import pyplot as plt
 
     dpo_beta = getattr(args, 'dpo_beta', 0.1)
     model_turn_marker = _get_model_turn_marker()
@@ -324,8 +462,8 @@ def _train_dpo(model_wrapper, model, tokenizer, train_examples, test_examples,
             }
 
     def dpo_collate_fn(batch):
-        # Collates a dpo fn batch with chosen and rejected examples into a single batch with padding.
-        # Why paddding and the need to reformat??
+        # Right-pads chosen and rejected sequences to the longest in the batch so they stack
+        # into tensors. Padded positions get label -100 (ignored) and attention mask 0.
         pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
 
         def _pad_field(field_name):
@@ -352,15 +490,23 @@ def _train_dpo(model_wrapper, model, tokenizer, train_examples, test_examples,
             "example_indices": [b["example_idx"] for b in batch],
         }
 
-    # original will put test here
-
     print(f"Training {model_wrapper.model_name} on DPO with {len(train_examples)} examples, beta={dpo_beta}")
 
     train_dataset = DPODataset(train_examples, tokenizer, args.max_seq_len)
 
+    # Seeded per epoch (below) so a resumed run sees the same batch order and
+    # can skip exactly the batches it already trained on.
+    loader_gen = torch.Generator()
     train_loader = DataLoader(
-            train_dataset, batch_size=args.train_batch_size,
-            shuffle=True, collate_fn=dpo_collate_fn, num_workers=0,
+        train_dataset, batch_size=args.train_batch_size,
+        shuffle=True, collate_fn=dpo_collate_fn, num_workers=0, generator=loader_gen,
+    )
+    val_loader = None
+    if test_examples:
+        val_loader = DataLoader(
+            DPODataset(test_examples, tokenizer, args.max_seq_len),
+            batch_size=args.train_batch_size, shuffle=False,
+            collate_fn=dpo_collate_fn, num_workers=0,
         )
 
     # For dpo_no_ref / contrastive_margin: skip reference logprobs
@@ -400,8 +546,7 @@ def _train_dpo(model_wrapper, model, tokenizer, train_examples, test_examples,
         model.eval()
         model.disable_adapter_layers()
 
-        all_examples_for_ref = train_examples
-        ref_dataset = DPODataset(all_examples_for_ref, tokenizer, args.max_seq_len)
+        ref_dataset = DPODataset(train_examples, tokenizer, args.max_seq_len)
         ref_batch_size = 4
         ref_loader = DataLoader(ref_dataset, batch_size=ref_batch_size, shuffle=False,
                                 collate_fn=dpo_collate_fn, num_workers=0)
@@ -442,17 +587,25 @@ def _train_dpo(model_wrapper, model, tokenizer, train_examples, test_examples,
         model.gradient_checkpointing_enable()
         print("  Gradient checkpointing enabled")
 
-    from transformers import get_linear_schedule_with_warmup
+    accum = args.gradient_accumulation
+    n_batches = len(train_loader)
+    # A short last group at the end of an epoch still gets its own optimizer step.
+    steps_per_epoch = max(1, math.ceil(n_batches / accum))
+    total_steps = steps_per_epoch * args.epochs
+    warmup_steps = min(50, total_steps // 10)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.999))
-    total_steps = len(train_loader) * args.epochs // args.gradient_accumulation
-    warmup_steps = min(50, total_steps // 10)
     scheduler = get_linear_schedule_with_warmup(
         optimizer, num_warmup_steps=warmup_steps, num_training_steps=total_steps,
     )
 
+    save_every = _every(args.save_every, total_steps)
+    eval_every = _every(args.eval_every, total_steps)
+    print(f"  {total_steps} optimizer steps ({steps_per_epoch}/epoch), "
+          f"checkpoint every {save_every or 'end'}, validation every {eval_every or 'end'}")
 
     def compute_dpo_loss(batch, batch_indices=None):
+        """Returns (loss, chosen_rewards, rejected_rewards); rewards are detached, per example."""
         input_device = model_wrapper._get_input_device()
         chosen_ids = batch["chosen_input_ids"].to(input_device)
         chosen_labels = batch["chosen_labels"].to(input_device)
@@ -473,11 +626,15 @@ def _train_dpo(model_wrapper, model, tokenizer, train_examples, test_examples,
             ref_rejected = torch.tensor([ref_logprobs_cache[i][1] for i in batch_indices],
                                         device=input_device, dtype=pi_rejected.dtype)
         else:
+            # Used for validation: reference = the same model with the adapter switched off
             model.disable_adapter_layers()
             with torch.no_grad():
                 ref_chosen = _compute_dpo_logprobs(model, chosen_ids, chosen_labels, chosen_mask)
                 ref_rejected = _compute_dpo_logprobs(model, rejected_ids, rejected_labels, rejected_mask)
             model.enable_adapter_layers()
+
+        chosen_rewards = dpo_beta * (pi_chosen - ref_chosen)
+        rejected_rewards = dpo_beta * (pi_rejected - ref_rejected)
 
         if use_margin_loss:
             chosen_len = (batch["chosen_labels"][:, 1:].to(input_device) != -100).sum(dim=1).float().clamp(min=1)
@@ -485,68 +642,163 @@ def _train_dpo(model_wrapper, model, tokenizer, train_examples, test_examples,
             norm_diff = pi_chosen / chosen_len - pi_rejected / rejected_len
             loss = F.relu(margin_value - norm_diff).mean()
         else:
-            chosen_rewards = dpo_beta * (pi_chosen - ref_chosen)
-            rejected_rewards = dpo_beta * (pi_rejected - ref_rejected)
             loss = -F.logsigmoid(chosen_rewards - rejected_rewards).mean()
 
-        return loss
+        return loss, chosen_rewards.detach(), rejected_rewards.detach()
 
-    max_dpo_val_batches = NotImplemented
+    def evaluate():
+        """Mean DPO loss on the test split, or None if there is none."""
+        if val_loader is None:
+            return None
+        model.eval()
+        losses = []
+        with torch.no_grad():
+            for i, batch in enumerate(val_loader):
+                if args.max_val_batches and i >= args.max_val_batches:
+                    break
+                loss, _, _ = compute_dpo_loss(batch, batch_indices=None)
+                losses.append(loss.item())
+        model.train()
+        return sum(losses) / len(losses) if losses else None
 
-    eval_every = NotImplemented
-    patience = 10
-    max_checkpoints = 5
-    best_val_loss = float('inf')
-    best_step = 0
-    patience_counter = 0
-    top_checkpoints = []
     checkpoints_dir = adapter_dir / "checkpoints"
-    checkpoints_dir.mkdir(exist_ok=True)
+    metrics_path = adapter_dir / "metrics.jsonl"
 
-    model.train()
     global_step = 0
-    running_loss = 0.0
+    running_loss_sum = 0.0
     train_loss_history = []
     val_loss_history = []
-    introspection_history = []
-    stopped_early = False
+    best_val_loss = float('inf')
+    best_step = 0
+    start_epoch = 0
+    skip_batches = 0
 
-    for epoch in range(args.epochs):
+    if resume_path is not None and (resume_path / "trainer_state.json").exists():
+        state = json.loads((resume_path / "trainer_state.json").read_text())
+        optimizer.load_state_dict(torch.load(resume_path / "optimizer.pt", map_location="cpu"))
+        scheduler.load_state_dict(torch.load(resume_path / "scheduler.pt", map_location="cpu"))
+        global_step = state["global_step"]
+        running_loss_sum = state["running_loss_sum"]
+        train_loss_history = [tuple(x) for x in state["train_loss_history"]]
+        val_loss_history = [tuple(x) for x in state["val_loss_history"]]
+        best_val_loss = state["best_val_loss"]
+        best_step = state["best_step"]
+        start_epoch = state["epoch"]
+        skip_batches = state["batches_done"]
+        if skip_batches >= n_batches:
+            start_epoch, skip_batches = start_epoch + 1, 0
+        print(f"  Resumed at step {global_step}: epoch {start_epoch + 1}, skipping {skip_batches} batches")
+    else:
+        if resume_path is not None:
+            print(f"  {resume_path} has no trainer_state.json: adapter weights loaded, "
+                  f"optimizer and step count start fresh")
+        if checkpoints_dir.exists():
+            print(f"  Fresh run: removing old checkpoints in {checkpoints_dir}")
+            shutil.rmtree(checkpoints_dir)
+        metrics_path.write_text("")
+    checkpoints_dir.mkdir(parents=True, exist_ok=True)
+
+    def save_checkpoint(epoch, batches_done):
+        ckpt_dir = checkpoints_dir / f"step_{global_step}"
+        ckpt_dir.mkdir(exist_ok=True)
+        model.save_pretrained(ckpt_dir)
+        torch.save(optimizer.state_dict(), ckpt_dir / "optimizer.pt")
+        torch.save(scheduler.state_dict(), ckpt_dir / "scheduler.pt")
+        # Written last: a checkpoint without it is incomplete and RESUME=latest skips it.
+        (ckpt_dir / "trainer_state.json").write_text(json.dumps({
+            "global_step": global_step, "epoch": epoch, "batches_done": batches_done,
+            "running_loss_sum": running_loss_sum,
+            "train_loss_history": train_loss_history, "val_loss_history": val_loss_history,
+            "best_val_loss": best_val_loss, "best_step": best_step,
+        }))
+        ckpts = sorted((p for p in checkpoints_dir.glob("step_*") if p.is_dir()),
+                       key=lambda p: int(p.name.split("_")[1]))
+        for old in ckpts[:-max(1, args.max_checkpoints)]:
+            shutil.rmtree(old, ignore_errors=True)
+
+    def log_metrics(record):
+        with open(metrics_path, "a") as f:
+            f.write(json.dumps(record) + "\n")
+
+    def run_validation():
+        nonlocal best_val_loss, best_step
+        val = evaluate()
+        if val is None:
+            return None
+        val_loss_history.append((global_step, val))
+        if val < best_val_loss:
+            best_val_loss, best_step = val, global_step
+        return val
+
+    model.train()
+    last_saved_step = global_step
+    for epoch in range(start_epoch, args.epochs):
+        loader_gen.manual_seed(args.seed + epoch)
+        step_loss = 0.0
+        step_chosen, step_rejected = [], []
         for batch_idx, batch in enumerate(tqdm(
             train_loader, desc=f"DPO Epoch {epoch + 1}/{args.epochs}",
         )):
-            batch_indices = batch.get("example_indices", None)
-            loss = compute_dpo_loss(batch, batch_indices=batch_indices) / args.gradient_accumulation
-            loss.backward()
-            running_loss += loss.item()
-            if (batch_idx + 1) % args.gradient_accumulation == 0:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                optimizer.step()
-                scheduler.step()
-                optimizer.zero_grad()
-                global_step += 1
+            if epoch == start_epoch and batch_idx < skip_batches:
+                continue
+            group_start = (batch_idx // accum) * accum
+            group_size = min(accum, n_batches - group_start)   # short last group at epoch end
 
-                train_loss_history.append((global_step, running_loss/global_step))
+            loss, chosen_r, rejected_r = compute_dpo_loss(batch, batch_indices=batch["example_indices"])
+            (loss / group_size).backward()
+            step_loss += loss.item() / group_size
+            step_chosen.append(chosen_r.float().cpu())
+            step_rejected.append(rejected_r.float().cpu())
 
-                # do i need all this??????
-                ckpt_dir = checkpoints_dir / f"step_{global_step}"
-                ckpt_dir.mkdir(exist_ok=True)
-                model.save_pretrained(ckpt_dir)
-                top_checkpoints.append((global_step, ckpt_dir))
-                top_checkpoints.sort(key=lambda x: x[0])
-                if len(top_checkpoints) > max_checkpoints:
-                    # Keep the newest max_checkpoints: drop the oldest (smallest step)
-                    _, oldest_dir = top_checkpoints.pop(0)
-                    shutil.rmtree(oldest_dir, ignore_errors=True)
+            if batch_idx + 1 < group_start + group_size:
+                continue
 
+            lr = scheduler.get_last_lr()[0]
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
+            scheduler.step()
+            optimizer.zero_grad()
+            global_step += 1
+            running_loss_sum += step_loss
 
-                print(f"  Step {global_step}/{total_steps}, "
-                          f"Train: {running_loss/global_step:.4f} ")
+            margins = torch.cat(step_chosen) - torch.cat(step_rejected)
+            record = {
+                "step": global_step, "epoch": epoch, "loss": step_loss,
+                "avg_loss": running_loss_sum / global_step,
+                "reward_margin": margins.mean().item(),
+                "reward_acc": (margins > 0).float().mean().item(),
+                "lr": lr,
+            }
+            train_loss_history.append((global_step, step_loss))
+
+            if eval_every and global_step % eval_every == 0:
+                record["val_loss"] = run_validation()
+
+            log_metrics(record)
+            tqdm.write(
+                f"  Step {global_step}/{total_steps}  loss {step_loss:.4f}  "
+                f"avg {record['avg_loss']:.4f}  margin {record['reward_margin']:+.4f}  "
+                f"acc {record['reward_acc']:.2f}"
+                + (f"  val {record['val_loss']:.4f}" if record.get("val_loss") is not None else "")
+            )
+
+            if save_every and global_step % save_every == 0:
+                save_checkpoint(epoch, batch_idx + 1)
+                last_saved_step = global_step
+
+            step_loss = 0.0
+            step_chosen, step_rejected = [], []
+
+    if not val_loss_history or val_loss_history[-1][0] != global_step:
+        val = run_validation()
+        if val is not None:
+            log_metrics({"step": global_step, "val_loss": val})
+            print(f"  Final validation loss: {val:.4f}")
+    if global_step != last_saved_step:
+        save_checkpoint(args.epochs - 1, n_batches)
 
     model.save_pretrained(adapter_dir)
     tokenizer.save_pretrained(adapter_dir)
-
-    from matplotlib import pyplot as plt
 
     # Save training curves
     fig, ax = plt.subplots(figsize=(10, 6))
@@ -570,22 +822,31 @@ def _train_dpo(model_wrapper, model, tokenizer, train_examples, test_examples,
     print(f"\nTraining completed. Adapter for model saved to {adapter_dir}.")
 
 
-# main process functions
+### Main process functions
 
-def prepare_data(args):
-    """Prepare the data for DPO training.
+def prepare_data(args) -> Path:
+    """Build (or reuse) the train/test split of DPO pairs; returns the path to data.json.
 
-    This function is a placeholder for data preparation logic.
-    In a real implementation, this would involve loading and processing the dataset.
+    An existing data.json is reused when it was built with the same model,
+    n_dpo_examples and seed, so a restarted run keeps the same split and the
+    reference-logprob cache stays valid. --overwrite forces a rebuild.
     """
-    # Placeholder: Load or generate your dataset here
-    # For example, you might load a JSON file containing training examples
-    random.seed(args.seed)  # same subsample + split every run
-    output_dir = Path(args.output_dir)
-    data_dir = output_dir / "data"
+    data_dir = _run_dir(args) / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
+    data_path = data_dir / "data.json"
+    meta = {"model": args.model, "n_dpo_examples": args.n_dpo_examples, "seed": args.seed}
 
-        # Get BOS token and detect if model is instruct
+    print(f"\nPreparing DPO data for {args.model} ({args.n_dpo_examples} examples, seed={args.seed})")
+
+    if data_path.exists() and not args.overwrite:
+        with open(data_path) as f:
+            existing = json.load(f)
+        if existing.get("meta") == meta:
+            print(f"Loaded existing data: {existing['n_train']} train, {existing['n_test']} test ({data_path})")
+            return data_path
+        print(f"Existing data.json was built with {existing.get('meta')}, not {meta}: rebuilding")
+
+    # Get BOS token and detect if model is instruct
     from transformers import AutoTokenizer
     base_tokenizer = AutoTokenizer.from_pretrained(
         MODEL_NAME_MAP.get(args.model, args.model), trust_remote_code=True
@@ -598,76 +859,90 @@ def prepare_data(args):
     with open(data_dir / "bos_token.txt", 'w') as f:
         f.write(bos_token)
 
-    DEFAULT_N_DPO = 0  # Default number of DPO examples if not specified
-
-    thing = lambda bos, args: generate_task_data_dpo_external(
-        bos_token=bos, n_examples=getattr(args, 'n_dpo_examples', DEFAULT_N_DPO),
+    examples = generate_task_data_dpo_external(
+        bos_token=bos_token,
+        n_examples=args.n_dpo_examples,
         exclude_type=getattr(args, 'dpo_exclude_type', None),
         dpo_exclude_domains=getattr(args, 'dpo_exclude_domains', None),
-        dpo_include_domains=getattr(args, 'dpo_include_domains', None))
+        dpo_include_domains=getattr(args, 'dpo_include_domains', None),
+        seed=args.seed,
+    )
 
-    # task_examples = TASK_DATA_GENERATORS[task_name](bos_token, args)
-    examples = thing(bos_token, args)  # Replace with actual data generation logic
-
-
-    # Train/test split (simple random split for all DPO ablation tasks)
-    random.shuffle(examples)
+    # Train/test split (simple seeded random split for all DPO ablation tasks)
+    random.Random(args.seed).shuffle(examples)
     split_point = int(len(examples) * 0.9)
     train_examples = examples[:split_point]
     test_examples = examples[split_point:]
 
     data = {
+        "meta": meta,
         "train": train_examples,
         "test": test_examples,
         "n_train": len(train_examples),
         "n_test": len(test_examples),
     }
-
-    with open(data_dir / f"data.json", 'w') as f:
+    with open(data_path, 'w') as f:
         json.dump(data, f)
     print(f"  Saved: {len(train_examples)} train, {len(test_examples)} test")
 
     print("\nData preparation complete!")
-    
+    return data_path
 
 
+def _resolve_resume(resume_from, adapter_dir: Path):
+    """Turn resume_from (path, checkpoint name or "latest") into a checkpoint dir, or None."""
+    if not resume_from:
+        return None
+    ckpt_root = adapter_dir / "checkpoints"
+    if resume_from == "latest":
+        ckpts = [p for p in ckpt_root.glob("step_*") if (p / "trainer_state.json").exists()]
+        if not ckpts:
+            print("RESUME=latest: no complete checkpoint yet, starting fresh")
+            return None
+        return max(ckpts, key=lambda p: int(p.name.split("_")[1]))
+    for cand in (Path(resume_from), ckpt_root / resume_from):
+        if (cand / "adapter_config.json").exists():
+            return cand
+    raise FileNotFoundError(f"resume_from={resume_from!r}: no adapter_config.json there or in {ckpt_root}")
 
-def finetune(model_name, dataset):
-    """LoRA finetune the model on a dummy dataset"""
-    args = ARGS
-    task_name = "dpo_external"   # _train_dpo's default; also names the data file, as in the original
-    output_dir = Path(args.output_dir)
-    data_path = output_dir / "data" / "data.json"   # same layout as the original repo
-    adapter_dir = Path("./adapter")
+
+def finetune(args, data_path: Path):
+    """LoRA-finetune the model with DPO on the pairs in data_path."""
+    task_name = "dpo_external"   # _train_dpo's default; as in the original
+    adapter_dir = _run_dir(args) / "adapter"
     adapter_dir.mkdir(parents=True, exist_ok=True)
 
-    from transformers import AutoTokenizer as _AutoTok
 
     _ft_tokenizer = _AutoTok.from_pretrained(
-        MODEL_NAME_MAP.get(model_name, model_name), trust_remote_code=True
+        MODEL_NAME_MAP.get(args.model, args.model), trust_remote_code=True
     )
     _detect_model_is_instruct(_ft_tokenizer)
 
     with open(data_path) as f:
         dataset = json.load(f)
 
-    train_examples = dataset["train"]
-    test_examples = dataset["test"]
+    # A pair whose prompt fills max_seq_len has no response tokens left after
+    # truncation: its loss is a constant ln 2 with zero gradient. Drop those.
+    def _fits(ex):
+        n_prompt = len(_ft_tokenizer(ex["formatted_prompt"], add_special_tokens=False)["input_ids"])
+        return n_prompt < args.max_seq_len - 1
+    train_examples = [ex for ex in dataset["train"] if _fits(ex)]
+    test_examples = [ex for ex in dataset["test"] if _fits(ex)]
+    n_dropped = dataset["n_train"] + dataset["n_test"] - len(train_examples) - len(test_examples)
+    if n_dropped:
+        print(f"  Dropped {n_dropped} pairs whose prompt leaves no room for a response "
+              f"within max_seq_len={args.max_seq_len}")
 
     if len(train_examples) == 0:
-        print(f"  No training examples, uh ok.")
-    
-    device = args.device
-    dtype = args.dtype
-    quantization = args.quantization  # other options: None, "8bit", "16bit", "32bit"
+        raise ValueError(f"No training examples in {data_path}")
 
-    model_wrapper = load_model(model_name, device = device, dtype = dtype, quantization = quantization)
+    model_wrapper = load_model(args.model, device=args.device, dtype=args.dtype,
+                               quantization=args.quantization)
     model = model_wrapper.model
     tokenizer = model_wrapper.tokenizer
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    #base adapter??
     # For full training versions, original repo has an eval introspection function, but we will skip that for now.
     base_adapter = getattr(args, 'base_adapter', None)
     if base_adapter:
@@ -675,33 +950,22 @@ def finetune(model_name, dataset):
         print(f"\n  Merging base adapter: {base_adapter}")
         model = _PeftModel.from_pretrained(model, base_adapter, is_trainable=False)
         model = model.merge_and_unload()
-        model_wrapper.model = model   
+        model_wrapper.model = model
 
     from peft import LoraConfig, get_peft_model, TaskType, PeftModel
 
-    resume_from = getattr(ARGS, 'resume_from', None)
-    if resume_from:
-        resume_path = Path(resume_from)
-        if not resume_path.exists():
-            resume_path = adapter_dir / "checkpoints" / resume_from
-        if resume_path.exists() and (resume_path / "adapter_config.json").exists():
-            print(f"Resuming from checkpoint: {resume_path}")
-            model = PeftModel.from_pretrained(model, str(resume_path), is_trainable=True)
-            model_wrapper.model = model
-        else:
-            lora_config = LoraConfig(task_type=TaskType.CAUSAL_LM, r=args.lora_rank,
-                                        lora_alpha=args.lora_alpha, target_modules="all-linear", lora_dropout=0.0)
-            model = get_peft_model(model, lora_config)
-            model_wrapper.model = model
+    resume_path = _resolve_resume(args.resume_from, adapter_dir)
+    if resume_path is not None:
+        print(f"Resuming from checkpoint: {resume_path}")
+        model = PeftModel.from_pretrained(model, str(resume_path), is_trainable=True)
     else:
         lora_config = LoraConfig(
             task_type=TaskType.CAUSAL_LM, r=args.lora_rank, lora_alpha=args.lora_alpha,
             target_modules="all-linear", lora_dropout=0.0,
-            init_lora_weights= True,
+            init_lora_weights=True,
         )
         model = get_peft_model(model, lora_config)
-        model_wrapper.model = model
-
+    model_wrapper.model = model
 
     model.print_trainable_parameters()
 
@@ -709,44 +973,123 @@ def finetune(model_name, dataset):
     mid_train_concept_vectors = None
 
     _train_dpo(model_wrapper, model, tokenizer, train_examples, test_examples,
-                       adapter_dir, args, base_rate_data,
-                       mid_train_concept_vectors=mid_train_concept_vectors, task_name=task_name)
+               adapter_dir, args, base_rate_data,
+               mid_train_concept_vectors=mid_train_concept_vectors, task_name=task_name,
+               resume_path=resume_path)
 
     model_wrapper.cleanup()
     del model, model_wrapper
-    torch.cuda.empty_cache()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
     print("\n Finetuning complete!")
 
+def perform_attribution(args, dataset):
+    """Perform data attribution methods"""
+
+
+    # Load model
+    from peft import PeftModel
+                  # same PROFILE/env as the training run
+    adapter_dir = _run_dir(args) / "adapter"     # or .../adapter/checkpoints/step_N
+
+    wrapper = load_model(args.model, device=args.device, dtype=args.dtype)
+    wrapper.model = PeftModel.from_pretrained(wrapper.model, str(adapter_dir))
+    wrapper.model.eval()
+
+    _ft_tokenizer = _AutoTok.from_pretrained(
+        MODEL_NAME_MAP.get(args.model, args.model), trust_remote_code=True
+    )
+    _detect_model_is_instruct(_ft_tokenizer)
+
+
+    # Load the dataset
+    with open(args.data_path) as f:
+        dataset = json.load(f)
+
+    # A pair whose prompt fills max_seq_len has no response tokens left after
+    # truncation: its loss is a constant ln 2 with zero gradient. Drop those.
+    def _fits(ex):
+        n_prompt = len(_ft_tokenizer(ex["formatted_prompt"], add_special_tokens=False)["input_ids"])
+        return n_prompt < args.max_seq_len - 1
+    train_examples = [ex for ex in dataset["train"] if _fits(ex)]
+    test_examples = [ex for ex in dataset["test"] if _fits(ex)]
+    n_dropped = dataset["n_train"] + dataset["n_test"] - len(train_examples) - len(test_examples)
+    if n_dropped:
+        print(f"  Dropped {n_dropped} pairs whose prompt leaves no room for a response "
+              f"within max_seq_len={args.max_seq_len}")
+
+    if len(train_examples) == 0:
+        raise ValueError(f"No training examples in {args.data_path}")
+
+
+    test_datapoints = [ (example['prompt'], example['chose'],  example['rejected']) for example in test_examples  ]
+
+
+    # Get examples of introspection (forced and non forced)
+
+    from utils.introspection_tools import introspective_examples
+
+    steered_results, control_results, ctrl_prompts, all_prompts = introspective_examples(wrapper, args)
+    print('Steered example', steered_results[0])
+    print('Non steered example', control_results[0])
+    print(ctrl_prompts[0])
+    print(all_prompts[0][0])
+    print(ctrl_prompts == all_prompts[0])
+
+    behaviour_datapoints = []
+
+    for i, (steered, control) in enumerate(zip(steered_results, control_results)):
+
+        prompt = ctrl_prompts[i]
+        pos_response = steered['response']   #features behaviour
+        neg_response = control['response']  #doesnt feature behaviour
+
+        behaviour_datapoints.append((prompt, pos_response, neg_response))
+        
+    # Get scores for each example in the dataset using the attribution method
+    # Print or save the attribution scores for analysis
+    from utils.probe_based import run_test_attribution
+
+    attr_data = run_test_attribution(wrapper.model, wrapper.tokenizer, test_datapoints, behaviour_datapoints, 26)
+
+
+    high = max(attr_data, key = lambda x: x[0])
+    for i in attr_data:
+        point = i[1]
+        score = i[0]
+        if score == high:
+            break
     
-# Main function
+    print('Highest similarity', point)
+    print('Corresponding datapoint', score)
 
-def run_experiment(model, concept, dataset, num_epochs=1):
-    """
-    Run a concept injection experiment on the given model using the specified concept and dataset.
 
-    Args:
-        model: The machine learning model to be tested.
-        concept: The concept to be injected into the model.
-        dataset: The dataset used for fine-tuning and evaluation.
-        num_epochs: Number of epochs for fine-tuning (default is 1).
+### Main function
 
-    """
+def run_experiment(args):
+    """Prepare the DPO data, then LoRA-finetune on it. All settings come from args."""
+    run_dir = _run_dir(args)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    config = vars(args)
+    print("Config:\n" + "\n".join(f"  {k} = {v!r}" for k, v in config.items()))
+    print(f"  output: {run_dir}")
+    (run_dir / "config.json").write_text(json.dumps(config, indent=2))
 
-    # Fine tune a model on the dataset with the concept injected
-    model_name = ARGS.model
-    prepare_data(ARGS)  # prepare_data currently loads its own data from ARGS.output_dir
-    finetune(model_name, dataset)   # finetune currently loads its own data from ARGS.output_dir
+    data_path = prepare_data(args)
 
-    # train_with_lora(model,
-    # tokenizer,
-    # dataset,
-    # val_dataset,
-    # output_dir)
+    with open(data_path) as f:
+        dataset = json.load(f)
+
+    print(dataset['train'][0])
+
+    # 
+    # 
     
+    if False:
+        finetune(args, data_path)
+
+    perform_attribution(args, dataset)
+
 if __name__ == "__main__":
-    # Example usage
-    model_name = "Qwen/Qwen2.5-0.5B"
-    concept = "example_concept"
-    dataset = "path/to/dataset.json"  # Replace with actual dataset path
-    run_experiment(model_name, concept, dataset, num_epochs=1)
+    run_experiment(_build_args())

@@ -21,3 +21,4 @@ safetensors
 huggingface_hub
 networkx
 peft
+bergson

@@ -1,0 +1,11 @@
+# Minimal set for prototype.py DPO training on a GPU image that already has torch.
+# torch is deliberately not listed: keep the image's CUDA build.
+transformers>=4.45
+peft
+accelerate
+datasets
+python-dotenv
+tqdm
+matplotlib
+huggingface_hub
+bitsandbytes   # only needed if quantization is used

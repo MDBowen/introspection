@@ -57,6 +57,7 @@ except ImportError:
     pass
 
 import argparse
+import functools
 import hashlib
 import json
 import math
@@ -66,13 +67,24 @@ from types import SimpleNamespace
 from typing import Dict, List
 
 import torch
+from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
 from transformers import AutoTokenizer as _AutoTok
 
+from kronfluence.analyzer import Analyzer, prepare_model
+from kronfluence.utils.dataset import DataLoaderKwargs
+from kronfluence.arguments import FactorArguments
+from kronfluence.utils.common.factor_arguments import all_low_precision_factor_arguments
+from kronfluence.utils.common.score_arguments import all_low_precision_score_arguments
+from kronfluence.arguments import ScoreArguments
+
+from utils.kronfluence_utils import AttributionTask
 
 from src.model_utils import MODEL_NAME_MAP
 from src.model_utils import load_model
+
+from transformers import DataCollatorForSeq2Seq
 
 _MODEL_IS_INSTRUCT = False
 _MODEL_HAS_GEMMA_TOKENS = False
@@ -115,7 +127,7 @@ SMOKE = dict(
     layer_idx=14,                   # original 37 was for Gemma 3 27B (62 layers); Qwen2.5-0.5B has 24, ~60% depth = 14
     strength=4.0,
 
-    # Reproducibility: seeds the DPO subsample, the train/test split and the batch order
+    # Reproducibility: seeds the DPO subsample, the train/test split, the LoRA init and the batch order
     seed=0,
 
     # Checkpointing and validation. In optimizer steps: N > 0 = every N steps,
@@ -411,6 +423,157 @@ def _every(n: int, total_steps: int):
     return None
 
 
+class DPODataset(Dataset):
+    """Tokenized chosen/rejected pairs; labels are -100 up to the start of the response."""
+
+    def __init__(self, examples, tokenizer, model_turn_marker, max_length=2048):
+        self.examples = examples
+        self.tokenizer = tokenizer
+        self.model_turn_marker = model_turn_marker
+        self.max_length = max_length
+
+    def __len__(self):
+        return len(self.examples)
+
+    def __getitem__(self, idx):
+        ex = self.examples[idx]
+        prompt = ex["formatted_prompt"]
+
+        chosen_full = prompt + ex["chosen"] + self.tokenizer.eos_token
+        rejected_full = prompt + ex["rejected"] + self.tokenizer.eos_token
+
+        chosen_tok = self.tokenizer(
+            chosen_full, return_tensors="pt", add_special_tokens=False,
+            max_length=self.max_length, truncation=True,
+        )
+        rejected_tok = self.tokenizer(
+            rejected_full, return_tensors="pt", add_special_tokens=False,
+            max_length=self.max_length, truncation=True,
+        )
+
+        chosen_ids = chosen_tok["input_ids"].squeeze(0)
+        rejected_ids = rejected_tok["input_ids"].squeeze(0)
+
+        marker_ids = self.tokenizer(self.model_turn_marker, add_special_tokens=False)['input_ids']
+        marker_len = len(marker_ids)
+
+        def _make_labels(ids):
+            labels = ids.clone()
+            ids_list = ids.tolist()
+            boundary = 0
+            for pos in range(len(ids_list) - marker_len, -1, -1):
+                if ids_list[pos:pos + marker_len] == marker_ids:
+                    boundary = pos + marker_len
+                    break
+            labels[:boundary] = -100
+            return labels
+
+        return {
+            "chosen_input_ids": chosen_ids,
+            "chosen_labels": _make_labels(chosen_ids),
+            "rejected_input_ids": rejected_ids,
+            "rejected_labels": _make_labels(rejected_ids),
+            "example_idx": idx,
+        }
+
+
+def dpo_collate_fn(batch, tokenizer):
+    # Right-pads chosen and rejected sequences to the longest in the batch so they stack
+    # into tensors. Padded positions get label -100 (ignored) and attention mask 0.
+    pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
+
+    def _pad_field(field_name):
+        tensors = [b[field_name] for b in batch]
+        max_len = max(t.shape[0] for t in tensors)
+        fill = -100 if "labels" in field_name else pad_id
+        padded = torch.full((len(batch), max_len), fill, dtype=torch.long)
+        mask = torch.zeros((len(batch), max_len), dtype=torch.long)
+        for i, t in enumerate(tensors):
+            padded[i, :t.shape[0]] = t
+            mask[i, :t.shape[0]] = 1
+        return padded, mask
+
+    chosen_ids, chosen_mask = _pad_field("chosen_input_ids")
+    chosen_labels, _ = _pad_field("chosen_labels")
+    rejected_ids, rejected_mask = _pad_field("rejected_input_ids")
+    rejected_labels, _ = _pad_field("rejected_labels")
+
+    return {
+        "chosen_input_ids": chosen_ids, "chosen_labels": chosen_labels,
+        "chosen_attention_mask": chosen_mask,
+        "rejected_input_ids": rejected_ids, "rejected_labels": rejected_labels,
+        "rejected_attention_mask": rejected_mask,
+        "example_indices": [b["example_idx"] for b in batch],
+    }
+
+
+def dpo_attribution_collate_fn(batch, tokenizer, ref_logprobs):
+    """Collate B pairs into 2B rows (all chosen, then all rejected) for kronfluence.
+
+    One set of rows means one forward pass and one attention mask per batch.
+    Split per-row results back into pairs with `chosen, rejected = x.chunk(2)`.
+    ref_logprobs maps example_idx -> (chosen, rejected) reference log-probs.
+    """
+    rows = [
+        {
+            "input_ids": b[f"{side}_input_ids"].tolist(),
+            "attention_mask": [1] * len(b[f"{side}_input_ids"]),
+            "labels": b[f"{side}_labels"].tolist(),
+        }
+        for side in ("chosen", "rejected") for b in batch
+    ]
+    out = dict(DataCollatorForSeq2Seq(tokenizer, label_pad_token_id=-100)(rows))
+    indices = [b["example_idx"] for b in batch]
+    out["ref_chosen_logprobs"] = torch.tensor([ref_logprobs[i][0] for i in indices])
+    out["ref_rejected_logprobs"] = torch.tensor([ref_logprobs[i][1] for i in indices])
+    out["example_indices"] = torch.tensor(indices)
+    return out
+
+
+def _filter_fitting(examples, tokenizer, max_seq_len):
+    """Drop pairs whose prompt fills max_seq_len.
+
+    They have no response tokens left after truncation, so their loss is a
+    constant ln 2 with zero gradient.
+    """
+    return [
+        ex for ex in examples
+        if len(tokenizer(ex["formatted_prompt"], add_special_tokens=False)["input_ids"]) < max_seq_len - 1
+    ]
+
+
+def _ref_fingerprint(args, train_examples) -> str:
+    """Identifies the model and data a reference-logprob cache was computed for.
+
+    The cache is keyed by position in train_examples, so it is only valid for
+    exactly the same examples in the same order (and the same model).
+    """
+    return hashlib.sha256(json.dumps(
+        [args.model, args.max_seq_len]
+        + [[ex["formatted_prompt"], ex["chosen"], ex["rejected"]] for ex in train_examples]
+    ).encode()).hexdigest()
+
+
+def _load_ref_logprobs(args, adapter_dir: Path, train_examples) -> Dict[int, tuple]:
+    """Load the reference log-probs cached by training: {example_idx: (chosen, rejected)}.
+
+    The merged fine-tuned model has no adapter to switch off, so attribution
+    can't recompute them and needs a cache that matches train_examples.
+    """
+    cache_path = adapter_dir / "ref_logprobs_cache.json"
+    fingerprint_path = adapter_dir / "ref_logprobs_cache.fingerprint"
+    if not (cache_path.exists() and fingerprint_path.exists()):
+        raise FileNotFoundError(f"No complete reference logprob cache in {adapter_dir}. Run the train stage first.")
+    if fingerprint_path.read_text().strip() != _ref_fingerprint(args, train_examples):
+        raise ValueError(f"The reference logprob cache in {adapter_dir} was built with a different model, "
+                         f"max_seq_len or training data. Re-run the train stage.")
+    cache = {int(k): tuple(v) for k, v in json.loads(cache_path.read_text()).items()}
+    if set(cache) != set(range(len(train_examples))):
+        raise ValueError(f"The reference logprob cache in {adapter_dir} has {len(cache)} entries "
+                         f"for {len(train_examples)} training examples. Re-run the train stage with --overwrite.")
+    return cache
+
+
 def _train_dpo(model_wrapper, model, tokenizer, train_examples, test_examples,
                adapter_dir, args, base_rate_data, mid_train_concept_vectors=None,
                task_name="dpo_external", resume_path=None):
@@ -420,7 +583,6 @@ def _train_dpo(model_wrapper, model, tokenizer, train_examples, test_examples,
     without loading two copies of the model.
     """
     import torch.nn.functional as F
-    from torch.utils.data import Dataset, DataLoader
     from transformers import get_linear_schedule_with_warmup
     import matplotlib
     matplotlib.use("Agg")   # no display on a rented box
@@ -428,103 +590,25 @@ def _train_dpo(model_wrapper, model, tokenizer, train_examples, test_examples,
 
     dpo_beta = getattr(args, 'dpo_beta', 0.1)
     model_turn_marker = _get_model_turn_marker()
-
-    class DPODataset(Dataset):
-        def __init__(self, examples, tokenizer, max_length=2048):
-            self.examples = examples
-            self.tokenizer = tokenizer
-            self.max_length = max_length
-
-        def __len__(self):
-            return len(self.examples)
-
-        def __getitem__(self, idx):
-            ex = self.examples[idx]
-            prompt = ex["formatted_prompt"]
-
-            chosen_full = prompt + ex["chosen"] + self.tokenizer.eos_token
-            rejected_full = prompt + ex["rejected"] + self.tokenizer.eos_token
-
-            chosen_tok = self.tokenizer(
-                chosen_full, return_tensors="pt", add_special_tokens=False,
-                max_length=self.max_length, truncation=True,
-            )
-            rejected_tok = self.tokenizer(
-                rejected_full, return_tensors="pt", add_special_tokens=False,
-                max_length=self.max_length, truncation=True,
-            )
-
-            chosen_ids = chosen_tok["input_ids"].squeeze(0)
-            rejected_ids = rejected_tok["input_ids"].squeeze(0)
-
-            marker_ids = self.tokenizer(model_turn_marker, add_special_tokens=False)['input_ids']
-            marker_len = len(marker_ids)
-
-            def _make_labels(ids):
-                labels = ids.clone()
-                ids_list = ids.tolist()
-                boundary = 0
-                for pos in range(len(ids_list) - marker_len, -1, -1):
-                    if ids_list[pos:pos + marker_len] == marker_ids:
-                        boundary = pos + marker_len
-                        break
-                labels[:boundary] = -100
-                return labels
-
-            return {
-                "chosen_input_ids": chosen_ids,
-                "chosen_labels": _make_labels(chosen_ids),
-                "rejected_input_ids": rejected_ids,
-                "rejected_labels": _make_labels(rejected_ids),
-                "example_idx": idx,
-            }
-
-    def dpo_collate_fn(batch):
-        # Right-pads chosen and rejected sequences to the longest in the batch so they stack
-        # into tensors. Padded positions get label -100 (ignored) and attention mask 0.
-        pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
-
-        def _pad_field(field_name):
-            tensors = [b[field_name] for b in batch]
-            max_len = max(t.shape[0] for t in tensors)
-            fill = -100 if "labels" in field_name else pad_id
-            padded = torch.full((len(batch), max_len), fill, dtype=torch.long)
-            mask = torch.zeros((len(batch), max_len), dtype=torch.long)
-            for i, t in enumerate(tensors):
-                padded[i, :t.shape[0]] = t
-                mask[i, :t.shape[0]] = 1
-            return padded, mask
-
-        chosen_ids, chosen_mask = _pad_field("chosen_input_ids")
-        chosen_labels, _ = _pad_field("chosen_labels")
-        rejected_ids, rejected_mask = _pad_field("rejected_input_ids")
-        rejected_labels, _ = _pad_field("rejected_labels")
-
-        return {
-            "chosen_input_ids": chosen_ids, "chosen_labels": chosen_labels,
-            "chosen_attention_mask": chosen_mask,
-            "rejected_input_ids": rejected_ids, "rejected_labels": rejected_labels,
-            "rejected_attention_mask": rejected_mask,
-            "example_indices": [b["example_idx"] for b in batch],
-        }
+    collate_fn = functools.partial(dpo_collate_fn, tokenizer=tokenizer)
 
     print(f"Training {model_wrapper.model_name} on DPO with {len(train_examples)} examples, beta={dpo_beta}")
 
-    train_dataset = DPODataset(train_examples, tokenizer, args.max_seq_len)
+    train_dataset = DPODataset(train_examples, tokenizer, model_turn_marker, args.max_seq_len)
 
     # Seeded per epoch (below) so a resumed run sees the same batch order and
     # can skip exactly the batches it already trained on.
     loader_gen = torch.Generator()
     train_loader = DataLoader(
         train_dataset, batch_size=args.train_batch_size,
-        shuffle=True, collate_fn=dpo_collate_fn, num_workers=0, generator=loader_gen,
+        shuffle=True, collate_fn=collate_fn, num_workers=0, generator=loader_gen,
     )
     val_loader = None
     if test_examples:
         val_loader = DataLoader(
-            DPODataset(test_examples, tokenizer, args.max_seq_len),
+            DPODataset(test_examples, tokenizer, model_turn_marker, args.max_seq_len),
             batch_size=args.train_batch_size, shuffle=False,
-            collate_fn=dpo_collate_fn, num_workers=0,
+            collate_fn=collate_fn, num_workers=0,
         )
 
     # For dpo_no_ref / contrastive_margin: skip reference logprobs
@@ -536,12 +620,7 @@ def _train_dpo(model_wrapper, model, tokenizer, train_examples, test_examples,
     ref_fingerprint_path = adapter_dir / "ref_logprobs_cache.fingerprint"
     ref_logprobs_cache = {}
 
-    # The cache is keyed by position in train_examples, so it is only valid for
-    # exactly the same examples in the same order (and the same model).
-    data_fingerprint = hashlib.sha256(json.dumps(
-        [args.model, args.max_seq_len]
-        + [[ex["formatted_prompt"], ex["chosen"], ex["rejected"]] for ex in train_examples]
-    ).encode()).hexdigest()
+    data_fingerprint = _ref_fingerprint(args, train_examples)
     cache_is_valid = (
         ref_cache_path.exists()
         and ref_fingerprint_path.exists()
@@ -564,10 +643,10 @@ def _train_dpo(model_wrapper, model, tokenizer, train_examples, test_examples,
         model.eval()
         model.disable_adapter_layers()
 
-        ref_dataset = DPODataset(train_examples, tokenizer, args.max_seq_len)
+        ref_dataset = DPODataset(train_examples, tokenizer, model_turn_marker, args.max_seq_len)
         ref_batch_size = 4
         ref_loader = DataLoader(ref_dataset, batch_size=ref_batch_size, shuffle=False,
-                                collate_fn=dpo_collate_fn, num_workers=0)
+                                collate_fn=collate_fn, num_workers=0)
 
         global_ref_idx = 0
         for batch in tqdm(ref_loader, desc="  Ref logprobs"):
@@ -966,9 +1045,106 @@ def load_finetuned_model(args):
     print(f"  Loaded fine-tuned model from {model_dir} (model_type={wrapper.model_type})")
     return wrapper
 
+def ekfac_attribution(args, data_path: Path):
+    '''Need to load the trained model, need examples of introspection for scoring 
+    and then give it the training dataset'''
+
+    wrapper = load_finetuned_model(args)
+    tokenizer = wrapper.tokenizer
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    tokenizer.padding_side = "right"   # as in training
+    _detect_model_is_instruct(tokenizer)   # sets the turn marker used to mask prompt labels
+
+    # The same pairs, in the same order, as finetune trained on
+    train_examples = _filter_fitting(json.loads(data_path.read_text())["train"], tokenizer, args.max_seq_len)
+    ref_logprobs = _load_ref_logprobs(args, _run_dir(args) / "adapter", train_examples)
+    train_dataset = DPODataset(train_examples, tokenizer, _get_model_turn_marker(), args.max_seq_len)
+
+    model = wrapper.model
+    task = AttributionTask()
+    model = prepare_model(model, task)
+
+    # Do i need to compile??
+
+    analyzer = Analyzer(analysis_name='test_qwen_500m',
+             model = model,
+             task = task,
+             profile=False,)
+
+    FACTOR_STRATEGY = "ekfac"
+
+    dataloader_kwargs = DataLoaderKwargs(collate_fn=functools.partial(
+        dpo_attribution_collate_fn, tokenizer=tokenizer, ref_logprobs=ref_logprobs))
+    analyzer.set_dataloader_kwargs(dataloader_kwargs)
+
+    factors_name = FACTOR_STRATEGY
+    factor_args = FactorArguments(strategy=FACTOR_STRATEGY, use_empirical_fisher=True) # use empirical fisher is false by default.
+
+    USE_HALF_PRECISION = False
+    USE_COMPILE = False
+
+    if USE_HALF_PRECISION:
+        factor_args = all_low_precision_factor_arguments(strategy=FACTOR_STRATEGY, dtype=torch.bfloat16)
+        factors_name += "_half"
+    if USE_COMPILE:
+        factors_name += "_compile"
+
+    analyzer.fit_all_factors(
+        factors_name=factors_name,
+        dataset=train_dataset,
+        per_device_batch_size=None,
+        factor_args=factor_args,
+        initial_per_device_batch_size_attempt=32,
+        overwrite_output_dir=False,
+    )
+
+    score_args = ScoreArguments()
+    scores_name = factor_args.strategy
+
+    QUERY_BATCH_SIZE = 16
+    TRAIN_BATCH_SIZE = 16
+    COMPUTE_PER_TOKEN_SCORES = False
+    QUERY_GRADIENT_RANK = -1
+
+    if USE_HALF_PRECISION:
+        score_args = all_low_precision_score_arguments(dtype=torch.bfloat16)
+        scores_name += "_half"
+    if USE_COMPILE:
+        scores_name += "_compile"
+    if COMPUTE_PER_TOKEN_SCORES:
+        score_args.compute_per_token_scores = True
+        scores_name += "_per_token"
+    rank = QUERY_GRADIENT_RANK if QUERY_GRADIENT_RANK != -1 else None
+    if rank is not None:
+        score_args.query_gradient_low_rank = rank
+        score_args.query_gradient_accumulation_steps = 10
+        scores_name += f"_qlr{rank}"
+
+    score_args.aggregate_query_gradients = True
+
+    introspection_data = NotImplemented
+
+    analyzer.compute_pairwise_scores(
+    scores_name=scores_name,
+    score_args=score_args,
+    factors_name=factors_name,
+    query_dataset=introspection_data,
+    train_dataset=train_dataset,
+    per_device_query_batch_size=QUERY_BATCH_SIZE,
+    per_device_train_batch_size=TRAIN_BATCH_SIZE,
+    overwrite_output_dir=False
+    )
+
+    ekfac_results = analyzer.load_pairwise_scores(scores_name)["all_modules"]
+    
+    
+
+
 
 def finetune(args, data_path: Path):
     """LoRA-finetune the model with DPO on the pairs in data_path."""
+    torch.manual_seed(args.seed)   # LoRA initialisation is random
     task_name = "dpo_external"   # _train_dpo's default; as in the original
     adapter_dir = _run_dir(args) / "adapter"
     adapter_dir.mkdir(parents=True, exist_ok=True)
@@ -982,13 +1158,8 @@ def finetune(args, data_path: Path):
     with open(data_path) as f:
         dataset = json.load(f)
 
-    # A pair whose prompt fills max_seq_len has no response tokens left after
-    # truncation: its loss is a constant ln 2 with zero gradient. Drop those.
-    def _fits(ex):
-        n_prompt = len(_ft_tokenizer(ex["formatted_prompt"], add_special_tokens=False)["input_ids"])
-        return n_prompt < args.max_seq_len - 1
-    train_examples = [ex for ex in dataset["train"] if _fits(ex)]
-    test_examples = [ex for ex in dataset["test"] if _fits(ex)]
+    train_examples = _filter_fitting(dataset["train"], _ft_tokenizer, args.max_seq_len)
+    test_examples = _filter_fitting(dataset["test"], _ft_tokenizer, args.max_seq_len)
     n_dropped = dataset["n_train"] + dataset["n_test"] - len(train_examples) - len(test_examples)
     if n_dropped:
         print(f"  Dropped {n_dropped} pairs whose prompt leaves no room for a response "
@@ -1014,6 +1185,8 @@ def finetune(args, data_path: Path):
         model_wrapper.model = model
 
     from peft import LoraConfig, get_peft_model, TaskType, PeftModel
+
+    
 
     resume_path = _resolve_resume(args.resume_from, adapter_dir)
     if resume_path is not None:
@@ -1090,6 +1263,10 @@ def perform_attribution(args):
     index_of = {dp: i for dp, (i, _) in zip(datapoints, examples)}
 
     # Behaviour examples: steered vs. control responses to the same trial prompt
+    # But i need to change this to include steered + identifies (forced and seperate unforced)
+    # And then pass the results.
+    # Otherwise the PBA attribution only looks at difference in activation between steered behaviour
+    # not the introspective behaviour.
     steered_results, control_results, ctrl_prompts, _ = introspective_examples(
         wrapper, args, is_instruct=is_instruct,
     )

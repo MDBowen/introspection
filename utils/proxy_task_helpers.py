@@ -41,22 +41,52 @@ def generate_batch_fixed(
         gen_kwargs["do_sample"] = True
         gen_kwargs["temperature"] = temperature
 
-    with torch.no_grad():
-        output_ids = model_wrapper.model.generate(**inputs, **gen_kwargs)
+    # with torch.no_grad():
+    #     output_ids = model_wrapper.model.generate(**inputs, **gen_kwargs)
 
-    # Use total input length (including padding) as the cutoff
+    # # Use total input length (including padding) as the cutoff
+    # batch_input_length = inputs['input_ids'].shape[1]
+    # outputs = []
+    
+    # gemma_models = ["gemma_2b", "gemma_7b", "gemma2_2b", "gemma2_9b", "gemma2_27b", "gemma3_27b"]
+    # for i in range(len(prompts)):
+    #     new_tokens = output_ids[i][batch_input_length:]
+    #     text = tokenizer.decode(new_tokens, skip_special_tokens=True)
+    #     if model_wrapper.model_name in gemma_models and text.startswith("model\n"):
+    #         text = text[len("model\n"):]
+    #     outputs.append(text.strip())
+
+    # return outputs, output_ids[:, batch_input_length:].cpu().tolist()
+    gen_kwargs["return_dict_in_generate"] = True
+    gen_kwargs["output_logits"] = True  # raw logits; output_scores would be post-temperature
+
+    with torch.no_grad():
+        out = model_wrapper.model.generate(**inputs, **gen_kwargs)
+
+    # Use total input length (including padding) as the cutoff; out.logits covers generated steps only
     batch_input_length = inputs['input_ids'].shape[1]
-    outputs = []
+    gen_ids = out.sequences[:, batch_input_length:].cpu()               # [B, T]
+    logits = torch.stack([l.float().cpu() for l in out.logits], dim=1)  # [B, T, V]
+
+    token_logprobs = torch.log_softmax(logits, dim=-1).gather(
+        -1, gen_ids.unsqueeze(-1)
+    ).squeeze(-1)                                                       # [B, T]
+
+    # Drop positions after a row finished (generate fills them with pad)
+    valid = gen_ids != tokenizer.pad_token_id
+
     gemma_models = ["gemma_2b", "gemma_7b", "gemma2_2b", "gemma2_9b", "gemma2_27b", "gemma3_27b"]
+    outputs, ids, logprobs = [], [], []
     for i in range(len(prompts)):
-        new_tokens = output_ids[i][batch_input_length:]
-        text = tokenizer.decode(new_tokens, skip_special_tokens=True)
+        ids_i = gen_ids[i][valid[i]].tolist()
+        text = tokenizer.decode(ids_i, skip_special_tokens=True)
         if model_wrapper.model_name in gemma_models and text.startswith("model\n"):
             text = text[len("model\n"):]
         outputs.append(text.strip())
+        ids.append(ids_i)
+        logprobs.append(token_logprobs[i][valid[i]].tolist())
 
-    return outputs
-
+    return outputs, ids, logprobs
 
 def contains_backtrack(response: str) -> bool:
     """

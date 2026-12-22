@@ -1269,8 +1269,11 @@ class ModelWrapper:
                 gen_kwargs["use_cache"] = False
 
             # Generate
+            gen_kwargs["return_dict_in_generate"] = True
+            gen_kwargs["output_logits"] = True  # raw logits; output_scores would be post-temperature
             with torch.no_grad():
-                output_ids = self.model.generate(**inputs, **gen_kwargs)
+                out = self.model.generate(**inputs, **gen_kwargs)
+
         finally:
             # ALWAYS clean up hook, even if exception occurs
             hook.remove()
@@ -1295,51 +1298,82 @@ class ModelWrapper:
         # Decode only the newly generated tokens for each sample
         # Important: model.generate() returns sequences WITH input tokens prepended
         # We need to identify exactly where the input ends and generation begins
-        outputs = []
+        # outputs = []
+        # ids = []
+        # for i in range(len(prompts)):
+        #     # Get non-padded input tokens for comparison
+        #     input_mask = inputs['attention_mask'][i]
+        #     input_tokens_no_pad = inputs['input_ids'][i][input_mask.bool()]
+
+        #     # Output sequence includes input + generated tokens
+        #     output_sequence = output_ids[i]
+
+        #     # Find where input tokens end in the output by comparing
+        #     # The output might have padding removed or might preserve it
+        #     # Strategy: Find the last position where input tokens match output tokens
+        #     input_len = len(input_tokens_no_pad)
+        #     output_len = len(output_sequence)
+
+        #     # Check if the output starts with the input tokens (no padding)
+        #     # or if we need to account for padding
+        #     if output_len >= input_len and torch.equal(output_sequence[:input_len], input_tokens_no_pad):
+        #         # Output starts with non-padded input, slice from there
+        #         generated_ids = output_sequence[input_len:]
+        #     else:
+        #         # Fall back to slicing from the full input sequence length (including padding)
+        #         # This handles cases where padding is preserved or tokenization changed
+        #         input_seq_len = inputs['input_ids'].shape[1]
+        #         if output_len > input_seq_len:
+        #             generated_ids = output_sequence[input_seq_len:]
+        #         else:
+        #             # Last resort: use attention mask sum
+        #             generated_ids = output_sequence[input_mask.sum().item():]
+        #     ids.append(generated_ids.cpu().tolist())
+        #     # Decode the generated tokens
+        #     if self.model_name in ["kimi_k2", "deepseek_v3"]:
+        #         output_text = self.tokenizer.decode(generated_ids.tolist(), skip_special_tokens=True)
+        #     else:
+        #         output_text = self.tokenizer.decode(generated_ids, skip_special_tokens=True)
+
+        #     # Fix for Gemma models: chat template includes "model\n" as regular tokens
+        #     # These don't get removed by skip_special_tokens, so we strip them manually
+        #     gemma_models = ["gemma_2b", "gemma_7b", "gemma2_2b", "gemma2_9b", "gemma2_27b", "gemma3_27b"]
+        #     if self.model_name in gemma_models and output_text.startswith("model\n"):
+        #         output_text = output_text[len("model\n"):]
+
+            
+
+        #     outputs.append(output_text.strip())
+
+        # return outputs, ids
+
+        # generate() keeps the (left-padded) input in sequences; generation starts
+        # at the padded input length for every row. out.logits only covers generated steps.
+        input_seq_len = inputs['input_ids'].shape[1]
+        gen_ids = out.sequences[:, input_seq_len:].cpu()                    # [B, T]
+        logits = torch.stack([l.float().cpu() for l in out.logits], dim=1)  # [B, T, V]
+
+        # Per-token log-prob of the sampled token
+        token_logprobs = torch.log_softmax(logits, dim=-1).gather(
+            -1, gen_ids.unsqueeze(-1)
+        ).squeeze(-1)                                                       # [B, T]
+
+        # Drop positions after a row finished (generate fills them with pad)
+        valid = gen_ids != self.tokenizer.pad_token_id                      # [B, T]
+
+        gemma_models = ["gemma_2b", "gemma_7b", "gemma2_2b", "gemma2_9b", "gemma2_27b", "gemma3_27b"]
+        outputs, ids, logprobs = [], [], []
         for i in range(len(prompts)):
-            # Get non-padded input tokens for comparison
-            input_mask = inputs['attention_mask'][i]
-            input_tokens_no_pad = inputs['input_ids'][i][input_mask.bool()]
-
-            # Output sequence includes input + generated tokens
-            output_sequence = output_ids[i]
-
-            # Find where input tokens end in the output by comparing
-            # The output might have padding removed or might preserve it
-            # Strategy: Find the last position where input tokens match output tokens
-            input_len = len(input_tokens_no_pad)
-            output_len = len(output_sequence)
-
-            # Check if the output starts with the input tokens (no padding)
-            # or if we need to account for padding
-            if output_len >= input_len and torch.equal(output_sequence[:input_len], input_tokens_no_pad):
-                # Output starts with non-padded input, slice from there
-                generated_ids = output_sequence[input_len:]
-            else:
-                # Fall back to slicing from the full input sequence length (including padding)
-                # This handles cases where padding is preserved or tokenization changed
-                input_seq_len = inputs['input_ids'].shape[1]
-                if output_len > input_seq_len:
-                    generated_ids = output_sequence[input_seq_len:]
-                else:
-                    # Last resort: use attention mask sum
-                    generated_ids = output_sequence[input_mask.sum().item():]
-
-            # Decode the generated tokens
-            if self.model_name in ["kimi_k2", "deepseek_v3"]:
-                output_text = self.tokenizer.decode(generated_ids.tolist(), skip_special_tokens=True)
-            else:
-                output_text = self.tokenizer.decode(generated_ids, skip_special_tokens=True)
-
-            # Fix for Gemma models: chat template includes "model\n" as regular tokens
-            # These don't get removed by skip_special_tokens, so we strip them manually
-            gemma_models = ["gemma_2b", "gemma_7b", "gemma2_2b", "gemma2_9b", "gemma2_27b", "gemma3_27b"]
+            ids_i = gen_ids[i][valid[i]].tolist()
+            output_text = self.tokenizer.decode(ids_i, skip_special_tokens=True)
+            # Gemma chat template leaves "model\n" as regular tokens
             if self.model_name in gemma_models and output_text.startswith("model\n"):
                 output_text = output_text[len("model\n"):]
-
             outputs.append(output_text.strip())
+            ids.append(ids_i)
+            logprobs.append(token_logprobs[i][valid[i]].tolist())
 
-        return outputs
+        return outputs, ids, logprobs
 
     def get_logits(
         self,
@@ -1534,3 +1568,5 @@ def load_model(
         dtype=dtype_map.get(dtype, torch.bfloat16),
         quantization_config=quantization_config,
     )
+
+

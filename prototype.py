@@ -84,6 +84,9 @@ from utils.kronfluence_utils import AttributionTask
 from src.model_utils import MODEL_NAME_MAP
 from src.model_utils import load_model
 
+from utils.introspection_tools import introspective_examples, attribution_examples
+from utils.probe_based import run_test_attribution, datapoints_from_examples
+
 from transformers import DataCollatorForSeq2Seq
 
 _MODEL_IS_INSTRUCT = False
@@ -145,6 +148,9 @@ SMOKE = dict(
     # (train also prepares data if missing; attribution needs a finished train stage)
     stage="all",
     attribution_split="train",      # which data.json split perform_attribution scores
+    # Rejected side of the EK-FAC measurement pairs: "steered" (a steered response that
+    # missed the thought), "control" (the unsteered response) or "both" (one score set each)
+    measurement_rejected="both",
 )
 
 REAL = {
@@ -528,6 +534,56 @@ def dpo_attribution_collate_fn(batch, tokenizer, ref_logprobs):
     out["ref_rejected_logprobs"] = torch.tensor([ref_logprobs[i][1] for i in indices])
     out["example_indices"] = torch.tensor(indices)
     return out
+
+
+def dpo_measurement_collate_fn(batch, tokenizer):
+    """Collate measurement pairs (from attribution_examples) into 2B rows, like
+    dpo_attribution_collate_fn, plus per-row steering vectors and start positions.
+
+    Right padding keeps prompt token positions absolute, so the start positions
+    computed from the prompt alone stay valid. A rejected row is steered only if
+    steer_rejected; otherwise its vector is zero.
+    """
+    rows = [
+        {
+            "input_ids": b[f"{side}_input_ids"].tolist(),
+            "attention_mask": [1] * len(b[f"{side}_input_ids"]),
+            "labels": b[f"{side}_labels"].tolist(),
+        }
+        for side in ("chosen", "rejected") for b in batch
+    ]
+    out = dict(DataCollatorForSeq2Seq(tokenizer, label_pad_token_id=-100)(rows))
+    chosen_vecs = [b["steering_vec"] for b in batch]
+    rejected_vecs = [v if b["steer_rejected"] else torch.zeros_like(v) for v, b in zip(chosen_vecs, batch)]
+    out["steering_vecs"] = torch.stack(chosen_vecs + rejected_vecs)
+    out["steering_start_pos"] = torch.tensor([b["steering_start_pos"] for b in batch] * 2, dtype=torch.long)
+    out["ref_chosen_logprobs"] = torch.tensor([b["ref_chosen_logprobs"] for b in batch])
+    out["ref_rejected_logprobs"] = torch.tensor([b["ref_rejected_logprobs"] for b in batch])
+    return out
+
+
+def pair_scores(scores: torch.Tensor, n_pairs: int, batch_size: int) -> torch.Tensor:
+    """Fold kronfluence's per-row train scores [Q, 2N] into per-pair scores [Q, N].
+
+    dpo_attribution_collate_fn lays each batch of b pairs out as b chosen rows then
+    b rejected rows, and kronfluence scores every row. A pair's loss gradient is the
+    sum of its two rows' gradients, so its score is the sum of the two row scores.
+    """
+    out, col = [], 0
+    for start in range(0, n_pairs, batch_size):
+        b = min(batch_size, n_pairs - start)
+        out.append(scores[:, col:col + b] + scores[:, col + b:col + 2 * b])
+        col += 2 * b
+    if col != scores.shape[1]:
+        raise ValueError(f"Expected {col} train score columns for {n_pairs} pairs, got {scores.shape[1]}")
+    return torch.cat(out, dim=1)
+
+
+def attribution_collate_fn(batch, tokenizer, ref_logprobs):
+    """Kronfluence uses one collate fn for train and query data: dispatch on the items."""
+    if "steering_vec" in batch[0]:
+        return dpo_measurement_collate_fn(batch, tokenizer)
+    return dpo_attribution_collate_fn(batch, tokenizer, ref_logprobs)
 
 
 def _filter_fitting(examples, tokenizer, max_seq_len):
@@ -1061,8 +1117,30 @@ def ekfac_attribution(args, data_path: Path):
     ref_logprobs = _load_ref_logprobs(args, _run_dir(args) / "adapter", train_examples)
     train_dataset = DPODataset(train_examples, tokenizer, _get_model_turn_marker(), args.max_seq_len)
 
+    # Measurement pairs: generate before prepare_model wraps the modules.
+    # Batched generation needs left padding; scoring and training use right padding.
+    is_instruct = _detect_model_is_instruct(tokenizer)
+    tokenizer.padding_side = "left"
+    _, measurement_datapoints = introspective_examples(
+        wrapper, args, is_instruct=is_instruct, rejected_source=args.measurement_rejected,
+    )
+    tokenizer.padding_side = "right"
+    if not isinstance(measurement_datapoints, dict):
+        measurement_datapoints = {args.measurement_rejected: measurement_datapoints}
+    query_datasets = {}
+    for source, datapoints in measurement_datapoints.items():
+        if not datapoints:
+            print(f"  No measurement pairs with rejected = {source}: skipping it")
+            continue
+        dpo_data = DPODataset(datapoints, tokenizer, _get_model_turn_marker(), args.max_seq_len)
+        query_datasets[source] = attribution_examples(wrapper, datapoints, dpo_data)
+    if not query_datasets:
+        raise ValueError("No introspective/non-introspective pairs to measure. "
+                         "Try more concepts or trials, or a different strength.")
+    wrapper.model.eval()
+
     model = wrapper.model
-    task = AttributionTask()
+    task = AttributionTask(args, wrapper)
     model = prepare_model(model, task)
 
     # Do i need to compile??
@@ -1074,8 +1152,9 @@ def ekfac_attribution(args, data_path: Path):
 
     FACTOR_STRATEGY = "ekfac"
 
+    # One collate fn for both train pairs and steered measurement pairs
     dataloader_kwargs = DataLoaderKwargs(collate_fn=functools.partial(
-        dpo_attribution_collate_fn, tokenizer=tokenizer, ref_logprobs=ref_logprobs))
+        attribution_collate_fn, tokenizer=tokenizer, ref_logprobs=ref_logprobs))
     analyzer.set_dataloader_kwargs(dataloader_kwargs)
 
     factors_name = FACTOR_STRATEGY
@@ -1123,20 +1202,22 @@ def ekfac_attribution(args, data_path: Path):
 
     score_args.aggregate_query_gradients = True
 
-    introspection_data = NotImplemented
-
-    analyzer.compute_pairwise_scores(
-    scores_name=scores_name,
-    score_args=score_args,
-    factors_name=factors_name,
-    query_dataset=introspection_data,
-    train_dataset=train_dataset,
-    per_device_query_batch_size=QUERY_BATCH_SIZE,
-    per_device_train_batch_size=TRAIN_BATCH_SIZE,
-    overwrite_output_dir=False
-    )
-
-    ekfac_results = analyzer.load_pairwise_scores(scores_name)["all_modules"]
+    ekfac_results = {}
+    for source, query_dataset in query_datasets.items():
+        source_scores_name = f"{scores_name}_rej_{source}"
+        analyzer.compute_pairwise_scores(
+            scores_name=source_scores_name,
+            score_args=score_args,
+            factors_name=factors_name,
+            query_dataset=query_dataset,
+            train_dataset=train_dataset,
+            per_device_query_batch_size=QUERY_BATCH_SIZE,
+            per_device_train_batch_size=TRAIN_BATCH_SIZE,
+            overwrite_output_dir=False,
+        )
+        row_scores = analyzer.load_pairwise_scores(source_scores_name)["all_modules"]
+        ekfac_results[source] = pair_scores(row_scores, len(train_dataset), TRAIN_BATCH_SIZE)   # [1, n_train]
+    return ekfac_results
     
     
 
@@ -1199,8 +1280,8 @@ def finetune(args, data_path: Path):
             init_lora_weights=True,
         )
         model = get_peft_model(model, lora_config)
+    
     model_wrapper.model = model
-
     model.print_trainable_parameters()
 
     base_rate_data = None
@@ -1234,8 +1315,6 @@ def perform_attribution(args):
     Writes <run_dir>/attribution/probe_scores.json (sorted, highest first) and
     behaviour_examples.json.
     """
-    from utils.introspection_tools import introspective_examples
-    from utils.probe_based import run_test_attribution, datapoints_from_examples
 
     run_dir = _run_dir(args)
     out_dir = run_dir / "attribution"
@@ -1270,6 +1349,12 @@ def perform_attribution(args):
     steered_results, control_results, ctrl_prompts, _ = introspective_examples(
         wrapper, args, is_instruct=is_instruct,
     )
+
+    evaluated, example_datapoints = introspective_examples(
+        wrapper, args, is_instruct=is_instruct,
+    )
+
+
     control_by_trial = {c["trial"]: (p, c["response"]) for c, p in zip(control_results, ctrl_prompts)}
     behaviour_datapoints = []
     for s in steered_results:
@@ -1284,6 +1369,12 @@ def perform_attribution(args):
     print(f"  Example control: {control_results[0]['response'][:200]!r}")
     (out_dir / "behaviour_examples.json").write_text(json.dumps(
         {"steered": steered_results, "control": control_results}, indent=2))
+
+    # need to make query dataset with:
+    # Chosen - model's logits for introspective responses (real or example?)
+    # Rejected - model's logits on non introspective or control responses 
+    #              (real or example?)
+    # Refrence - SFT model on the same responses?
 
     attr_data = run_test_attribution(wrapper.model, wrapper.tokenizer, datapoints,
                                      behaviour_datapoints, args.layer_idx)

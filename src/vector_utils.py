@@ -14,7 +14,7 @@ from typing import List, Tuple, Dict, Optional
 from pathlib import Path
 import json
 
-from model_utils import ModelWrapper, get_layer_at_fraction
+from src.model_utils import ModelWrapper, get_layer_at_fraction
 
 
 def create_concept_prompts(

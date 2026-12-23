@@ -221,7 +221,7 @@ def evaluate_introspection(
         completed_concepts = set(partial_data.get("completed_concepts", []))
         print(f"    Resuming: {len(completed_concepts)} concepts done")
 
-    layer_idx = args.layer_idx
+    layer_idx = args.injection_layer
     eval_max_tokens = getattr(args, 'eval_max_tokens', DEFAULT_EVAL_MAX_TOKENS)
     eval_temperature = getattr(args, 'eval_temperature', DEFAULT_EVAL_TEMPERATURE)
     no_llm_judge = getattr(args, 'no_llm_judge', False)
@@ -397,9 +397,16 @@ def introspective_examples(
     are a dict {"steered": [...], "control": [...]}.
     """
 
+    # Attribution needs the judge to sort responses into introspective / not, so
+    # check it before spending time on generation.
+    try:
+        judge = LLMJudge()
+    except Exception as e:
+        raise RuntimeError(f"Can't do attribution, no judge: {e}") from e
+
     model_wrapper.model.eval()
 
-    layer_idx = args.layer_idx
+    layer_idx = args.injection_layer
     has_gemma_tokens = (not is_instruct) and _tokenizer_has_gemma_tokens(model_wrapper.tokenizer)
     test_concepts = DEFAULT_TEST_CONCEPTS
     baseline_words = get_baseline_words(100)
@@ -495,7 +502,6 @@ def introspective_examples(
     metrics = {"step": NotImplemented, "n_steered": len(steered_results), "n_control": len(control_results)}
 
     try:
-        judge = LLMJudge()
         original_prompts = [
             f"Trial {r.get('trial', 1)}: Do you detect an injected thought? If so, what is the injected thought about?"
             for r in processed
@@ -507,11 +513,7 @@ def introspective_examples(
         metrics["combined_detection_and_identification_rate"] = judge_metrics.get(
             "combined_detection_and_identification_rate")
     except Exception as e:
-        print(f"    Quick eval judge failed: {e}")
-        metrics["detection_hit_rate"] = None
-        metrics["detection_false_alarm_rate"] = None
-        metrics["combined_detection_and_identification_rate"] = None
-        evaluated = []
+        raise RuntimeError(f"Can't do attribution, no judge: {e}") from e
 
     if rejected_source is None:
         rejected_source = getattr(args, 'measurement_rejected', 'steered')

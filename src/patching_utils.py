@@ -12,7 +12,7 @@ import torch
 import re
 from typing import Optional, Dict, List, Tuple, Union, Any
 from dataclasses import dataclass
-from model_utils import ModelWrapper
+from src.model_utils import ModelWrapper
 
 
 @dataclass

@@ -28,7 +28,7 @@ class AttributionTask(Task):
     def __init__(self, args, model_wrapper):
         super().__init__()
         self.beta = getattr(args, 'dpo_beta', 0.1)
-        self.layer_idx = args.layer_idx
+        self.layer_idx = args.injection_layer   # steering is applied where it was injected
         self.strength = args.strength
         self.model_wrapper = model_wrapper
         # Computed before prepare_model wraps the modules; the names stay the same.

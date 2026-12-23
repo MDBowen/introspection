@@ -127,8 +127,14 @@ SMOKE = dict(
 
     # Mid-training introspection eval (0 = off)
     eval_introspection_every=0,
-    layer_idx=14,                   # original 37 was for Gemma 3 27B (62 layers); Qwen2.5-0.5B has 24, ~60% depth = 14
+    injection_layer=14,             # layer the concept vector is extracted at and injected into.
+                                    # original 37 was for Gemma 3 27B (62 layers); Qwen2.5-0.5B has 24, ~60% depth = 14
     strength=4.0,
+
+    # Probe-based attribution: layer whose activations build the behaviour vector and
+    # score the pairs. Kept apart from injection_layer: there the activations mostly
+    # reflect the injected vector itself, not the model's response to it.
+    pba_layer=20,                   # Qwen2.5-0.5B: ~85% depth
 
     # Reproducibility: seeds the DPO subsample, the train/test split, the LoRA init and the batch order
     seed=0,
@@ -1100,55 +1106,19 @@ def load_finetuned_model(args):
     wrapper.model_name = args.model
     print(f"  Loaded fine-tuned model from {model_dir} (model_type={wrapper.model_type})")
     return wrapper
+    
 
-def ekfac_attribution(args, data_path: Path):
-    '''Need to load the trained model, need examples of introspection for scoring 
-    and then give it the training dataset'''
-
-    wrapper = load_finetuned_model(args)
-    tokenizer = wrapper.tokenizer
-    if tokenizer.pad_token is None:
-        tokenizer.pad_token = tokenizer.eos_token
-    tokenizer.padding_side = "right"   # as in training
-    _detect_model_is_instruct(tokenizer)   # sets the turn marker used to mask prompt labels
-
-    # The same pairs, in the same order, as finetune trained on
-    train_examples = _filter_fitting(json.loads(data_path.read_text())["train"], tokenizer, args.max_seq_len)
-    ref_logprobs = _load_ref_logprobs(args, _run_dir(args) / "adapter", train_examples)
-    train_dataset = DPODataset(train_examples, tokenizer, _get_model_turn_marker(), args.max_seq_len)
-
-    # Measurement pairs: generate before prepare_model wraps the modules.
-    # Batched generation needs left padding; scoring and training use right padding.
-    is_instruct = _detect_model_is_instruct(tokenizer)
-    tokenizer.padding_side = "left"
-    _, measurement_datapoints = introspective_examples(
-        wrapper, args, is_instruct=is_instruct, rejected_source=args.measurement_rejected,
-    )
-    tokenizer.padding_side = "right"
-    if not isinstance(measurement_datapoints, dict):
-        measurement_datapoints = {args.measurement_rejected: measurement_datapoints}
-    query_datasets = {}
-    for source, datapoints in measurement_datapoints.items():
-        if not datapoints:
-            print(f"  No measurement pairs with rejected = {source}: skipping it")
-            continue
-        dpo_data = DPODataset(datapoints, tokenizer, _get_model_turn_marker(), args.max_seq_len)
-        query_datasets[source] = attribution_examples(wrapper, datapoints, dpo_data)
-    if not query_datasets:
-        raise ValueError("No introspective/non-introspective pairs to measure. "
-                         "Try more concepts or trials, or a different strength.")
-    wrapper.model.eval()
+def run_ekfac(args, wrapper, tokenizer, train_dataset, query_datasets, ref_logprobs):
 
     model = wrapper.model
     task = AttributionTask(args, wrapper)
     model = prepare_model(model, task)
-
+    run_dir = _run_dir(args)
+    out_dir = run_dir / "attribution"
     # Do i need to compile??
 
-    analyzer = Analyzer(analysis_name='test_qwen_500m',
-             model = model,
-             task = task,
-             profile=False,)
+    analyzer = Analyzer(analysis_name=args.model.replace("/", "_"), model=model, task=task,
+                    profile=False, output_dir=str(out_dir / "kronfluence"))
 
     FACTOR_STRATEGY = "ekfac"
 
@@ -1218,10 +1188,22 @@ def ekfac_attribution(args, data_path: Path):
         row_scores = analyzer.load_pairwise_scores(source_scores_name)["all_modules"]
         ekfac_results[source] = pair_scores(row_scores, len(train_dataset), TRAIN_BATCH_SIZE)   # [1, n_train]
     return ekfac_results
-    
-    
 
-
+def run_pba(args, wrapper, train_examples, behaviour_datapoints, out_dir, source):
+    if not 0 <= args.pba_layer < wrapper.n_layers:
+        raise ValueError(f"pba_layer={args.pba_layer} is out of range for a {wrapper.n_layers}-layer model")
+    if args.pba_layer == args.injection_layer:
+        print(f"  Warning: pba_layer equals injection_layer ({args.pba_layer}); the probe "
+              f"will mostly see the injected vector, not the model's response to it")
+    attr = run_test_attribution(args, wrapper.model, wrapper.tokenizer, train_examples,
+                                behaviour_datapoints, args.pba_layer)
+    results = [{"rank": r, "score": s, "index": i, "prompt": ex["prompt"],
+                "chosen": ex["chosen"], "rejected": ex["rejected"]}
+               for r, (s, i, ex) in enumerate(attr, start=1)]
+    (out_dir / f"probe_scores_rej_{source}.json").write_text(json.dumps(
+        {"layer": args.pba_layer, "n_behaviour_pairs": len(behaviour_datapoints),
+         "results": results}, indent=2))
+    return results
 
 def finetune(args, data_path: Path):
     """LoRA-finetune the model with DPO on the pairs in data_path."""
@@ -1301,106 +1283,51 @@ def finetune(args, data_path: Path):
 
     print("\n Finetuning complete!")
 
-def perform_attribution(args):
-    """Score DPO pairs by how well they line up with introspective behaviour, using
-    the fine-tuned model saved by finetune.
+def run_attributions(args, ekfac = True, pba = True):
 
-    Behaviour: for each introspection trial, the response with a concept injected
-    (steered) vs. the response to the same prompt without injection (control).
-    The probe direction is mean activation(steered) - mean activation(control) at
-    layer args.layer_idx, and each pair of the chosen split is scored by the
-    cosine similarity of its activation(chosen) - activation(rejected) to that
-    direction. Both steps use the same fine-tuned model.
-
-    Writes <run_dir>/attribution/probe_scores.json (sorted, highest first) and
-    behaviour_examples.json.
-    """
 
     run_dir = _run_dir(args)
     out_dir = run_dir / "attribution"
     out_dir.mkdir(parents=True, exist_ok=True)
+    data_path = run_dir / "data" / "data.json"
 
     wrapper = load_finetuned_model(args)
-    is_instruct = _detect_model_is_instruct(wrapper.tokenizer)
+    tokenizer = wrapper.tokenizer
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    tokenizer.padding_side = "right"   # as in training
+    is_instruct = _detect_model_is_instruct(tokenizer)   # sets the turn marker used to mask prompt labels
 
-    # Pairs to attribute, formatted exactly as in training
-    data_path = run_dir / "data" / "data.json"
-    with open(data_path) as f:
-        dataset = json.load(f)
-    split = args.attribution_split
-    tok = wrapper.tokenizer
-    examples = [
-        (i, ex) for i, ex in enumerate(dataset[split])
-        if len(tok(ex["formatted_prompt"], add_special_tokens=False)["input_ids"]) < args.max_seq_len - 1
-    ]
-    if not examples:
-        raise ValueError(f"No usable {split} examples in {data_path}")
-    if len(examples) < len(dataset[split]):
-        print(f"  Skipping {len(dataset[split]) - len(examples)} {split} pairs whose prompt "
-              f"fills max_seq_len={args.max_seq_len}")
-    datapoints = datapoints_from_examples([ex for _, ex in examples])
-    index_of = {dp: i for dp, (i, _) in zip(datapoints, examples)}
+    # The same pairs, in the same order, as finetune trained on
+    train_examples = _filter_fitting(json.loads(data_path.read_text())["train"], tokenizer, args.max_seq_len)
+    ref_logprobs = _load_ref_logprobs(args, _run_dir(args) / "adapter", train_examples)
+    train_dataset = DPODataset(train_examples, tokenizer, _get_model_turn_marker(), args.max_seq_len)
 
-    # Behaviour examples: steered vs. control responses to the same trial prompt
-    # But i need to change this to include steered + identifies (forced and seperate unforced)
-    # And then pass the results.
-    # Otherwise the PBA attribution only looks at difference in activation between steered behaviour
-    # not the introspective behaviour.
-    steered_results, control_results, ctrl_prompts, _ = introspective_examples(
-        wrapper, args, is_instruct=is_instruct,
+    tokenizer.padding_side = "left"
+    _, measurement_datapoints = introspective_examples(
+        wrapper, args, is_instruct=is_instruct, rejected_source=args.measurement_rejected,
     )
+    tokenizer.padding_side = "right"
+    if not isinstance(measurement_datapoints, dict):
+        measurement_datapoints = {args.measurement_rejected: measurement_datapoints}
+    measurement_datapoints = {s: d for s, d in measurement_datapoints.items() if d}
+    if not measurement_datapoints:
+        raise ValueError("No introspective/non-introspective pairs to measure. ...")
 
-    evaluated, example_datapoints = introspective_examples(
-        wrapper, args, is_instruct=is_instruct,
-    )
-
-
-    control_by_trial = {c["trial"]: (p, c["response"]) for c, p in zip(control_results, ctrl_prompts)}
-    behaviour_datapoints = []
-    for s in steered_results:
-        prompt, control_response = control_by_trial[s["trial"]]
-        if s["response"].strip() and control_response.strip():   # probe needs response tokens
-            behaviour_datapoints.append((prompt, s["response"], control_response))
-    if not behaviour_datapoints:
-        raise ValueError("Every steered or control response was empty")
-    print(f"  {len(behaviour_datapoints)} behaviour pairs "
-          f"({len(steered_results)} steered, {len(control_results)} control responses)")
-    print(f"  Example steered ({steered_results[0]['concept']}): {steered_results[0]['response'][:200]!r}")
-    print(f"  Example control: {control_results[0]['response'][:200]!r}")
-    (out_dir / "behaviour_examples.json").write_text(json.dumps(
-        {"steered": steered_results, "control": control_results}, indent=2))
-
-    # need to make query dataset with:
-    # Chosen - model's logits for introspective responses (real or example?)
-    # Rejected - model's logits on non introspective or control responses 
-    #              (real or example?)
-    # Refrence - SFT model on the same responses?
-
-    attr_data = run_test_attribution(wrapper.model, wrapper.tokenizer, datapoints,
-                                     behaviour_datapoints, args.layer_idx)
-
-    results = []
-    for rank, (score, dp) in enumerate(attr_data, start=1):
-        prompt, chosen, rejected = dp
-        ex = dataset[split][index_of[dp]]
-        results.append({
-            "rank": rank, "score": score, "split": split, "index": index_of[dp],
-            "prompt": ex["prompt"], "chosen": chosen, "rejected": rejected,
-        })
-    (out_dir / "probe_scores.json").write_text(json.dumps(
-        {"layer": args.layer_idx, "n_behaviour_pairs": len(behaviour_datapoints),
-         "results": results}, indent=2))
-
-    print(f"\n  Probe scores for {len(results)} {split} pairs (layer {args.layer_idx}):")
-    for r in results[:3]:
-        print(f"    top    #{r['index']:>4}  {r['score']:+.4f}  {r['prompt'][:80]!r}")
-    for r in results[-3:]:
-        print(f"    bottom #{r['index']:>4}  {r['score']:+.4f}  {r['prompt'][:80]!r}")
-    print(f"  Saved to {out_dir}")
-
+    results = {}
+    if pba:   # before prepare_model touches the modules
+        results["pba"] = {src: run_pba(args, wrapper, train_examples, dps, out_dir, src)
+                          for src, dps in measurement_datapoints.items()}
+    if ekfac:
+        query_datasets = {src: attribution_examples(
+                              wrapper, dps, DPODataset(dps, tokenizer, _get_model_turn_marker(), args.max_seq_len))
+                          for src, dps in measurement_datapoints.items()}
+        wrapper.model.eval()
+        ek = run_ekfac(args, wrapper, tokenizer, train_dataset, query_datasets, ref_logprobs)
+        (out_dir / "ekfac_scores.json").write_text(json.dumps({s: v[0].tolist() for s, v in ek.items()}))
+        results["ekfac"] = ek
     wrapper.cleanup()
     return results
-
 
 ### Main function
 
@@ -1420,7 +1347,7 @@ def run_experiment(args):
     if args.stage in ("all", "train"):
         finetune(args, data_path)
     if args.stage in ("all", "attribution"):
-        perform_attribution(args)
+        run_attributions(args)
 
 
 if __name__ == "__main__":

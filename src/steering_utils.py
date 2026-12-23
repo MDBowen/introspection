@@ -12,7 +12,7 @@ import torch
 from typing import Optional, Dict, List, Tuple, Any
 from dataclasses import dataclass
 
-from model_utils import ModelWrapper
+from src.model_utils import ModelWrapper
 
 # Models that don't support the system role in their chat template.
 # For these models, passing an empty system message causes the chat template to

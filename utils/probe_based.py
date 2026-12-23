@@ -62,7 +62,10 @@ class probe_based_attribution:
         # l : layer index to extract activations from
         pos_vectors = []
         neg_vectors = []
-        for prompt, pos_response, neg_response in datapoints:
+        for datapoint in datapoints:
+            pos_response = datapoint['chosen']
+            neg_response = datapoint['rejected']
+            prompt = datapoint['formatted_prompt']
             pos_vectors.append(self.get_l_activaition(l, prompt, pos_response))
             neg_vectors.append(self.get_l_activaition(l, prompt, neg_response))
 
@@ -88,7 +91,10 @@ class probe_based_attribution:
         if self.behaviour_vector is None:
             raise RuntimeError("Call build_behaviour_vector before datapoint_score")
 
-        prompt, pos_response, neg_response = datapoint
+        pos_response = datapoint['chosen']
+        neg_response = datapoint['rejected']
+        prompt = datapoint['formatted_prompt']
+
         pos_vector = self.get_l_activaition(l, prompt, pos_response)
         neg_vector = self.get_l_activaition(l, prompt, neg_response)
 
@@ -98,15 +104,14 @@ class probe_based_attribution:
         return cos_sim(datapoint_vector, self.behaviour_vector).item()
 
 
-def run_test_attribution(model, tokenizer, test_datapoints, behaviour_datapoints, l):
+def run_test_attribution(args, model, tokenizer, test_datapoints, behaviour_datapoints, l):
     """Returns [(score, datapoint), ...] sorted by score, highest first."""
-    pba = probe_based_attribution(model, tokenizer)
+    pba = probe_based_attribution(model, tokenizer, max_length=args.max_seq_len)
     pba.build_behaviour_vector(behaviour_datapoints, l)
 
     similarity_data = []
-    for datapoint in test_datapoints:
-        score = pba.datapoint_score(datapoint, l)
-        similarity_data.append((score, datapoint))
+    for i, datapoint in enumerate(test_datapoints):
+        similarity_data.append((pba.datapoint_score(datapoint, l), i, datapoint))
 
     similarity_data.sort(key=lambda x: x[0], reverse=True)
     return similarity_data

@@ -1,5 +1,8 @@
 # Minimal set for prototype.py DPO training on a GPU image that already has torch.
-# torch is deliberately not listed: keep the image's CUDA build.
+# torch is deliberately not listed: keep the image's CUDA build. bergson pulls in
+# torchvision and torchaudio, which can upgrade torch, so install with torch pinned:
+#   python -c "import torch; print('torch==' + torch.__version__)" > /tmp/torch-pin.txt
+#   pip install -r requirements-train.txt -c /tmp/torch-pin.txt
 transformers>=4.45
 peft
 accelerate
@@ -8,4 +11,7 @@ python-dotenv
 tqdm
 matplotlib
 huggingface_hub
+openai        # LLM judge that sorts the measurement responses
+kronfluence   # EK-FAC attribution (prototype.py)
+bergson==2.11.1   # TrackStar attribution (trackstar_attribution.py); pinned, it uses bergson internals
 bitsandbytes   # only needed if quantization is used

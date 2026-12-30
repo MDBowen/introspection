@@ -26,7 +26,8 @@ vast.ai, in a bash terminal or %%bash cells in Jupyter:
 
     # 1. setup, once per instance
     cd /workspace && git clone <repo> introspection && cd introspection
-    pip install -q -r requirements-train.txt
+    python -c "import torch; print('torch==' + torch.__version__)" > /tmp/torch-pin.txt   # keep the image's CUDA build
+    pip install -q -r requirements-train.txt -c /tmp/torch-pin.txt
     python -c "import torch; assert torch.cuda.is_available(), 'no GPU'; print(torch.cuda.get_device_name())"
 
     # 2. launch in the background (survives closing the tab or losing the kernel)
@@ -63,6 +64,7 @@ import json
 import math
 import random
 import shutil
+import time
 from types import SimpleNamespace
 from typing import Dict, List
 
@@ -1089,6 +1091,7 @@ def _save_full_model(model, tokenizer, args, adapter_dir: Path):
     (out_dir / "finetune_info.json").write_text(json.dumps({
         "base_model": args.model, "base_adapter": args.base_adapter,
         "adapter_dir": str(adapter_dir), "dtype": args.dtype,
+        "saved_at": time.time(),   # identifies this run, see _load_measurement_pairs
     }, indent=2))
     return out_dir
 
@@ -1283,9 +1286,44 @@ def finetune(args, data_path: Path):
 
     print("\n Finetuning complete!")
 
-def run_attributions(args, ekfac = True, pba = True):
+def _load_measurement_pairs(args, wrapper, tokenizer, is_instruct, out_dir: Path) -> Dict[str, List[Dict]]:
+    """Measurement pairs per rejected source, generated once and then reused.
+
+    Generation samples at temperature 1 and is sorted by an LLM judge, so every call
+    gives different pairs. Saving them lets each attribution method score the same
+    query set. They are regenerated if the model or the injection settings changed,
+    or with --overwrite.
+    """
+    pairs_path = out_dir / "measurement_pairs.pt"
+    meta = {
+        "finetune": json.loads((_full_model_dir(args) / "finetune_info.json").read_text()),
+        **{k: getattr(args, k) for k in ("model", "injection_layer", "strength",
+                                         "max_seq_len", "measurement_rejected")},
+    }
+    if pairs_path.exists() and not args.overwrite:
+        saved = torch.load(pairs_path, map_location="cpu", weights_only=True)
+        if saved["meta"] == meta:
+            print(f"  Loaded saved measurement pairs from {pairs_path}")
+            return saved["pairs"]
+        print("  Saved measurement pairs are from a different model or settings: regenerating")
+
+    tokenizer.padding_side = "left"
+    _, pairs = introspective_examples(
+        wrapper, args, is_instruct=is_instruct, rejected_source=args.measurement_rejected,
+    )
+    tokenizer.padding_side = "right"
+    if not isinstance(pairs, dict):
+        pairs = {args.measurement_rejected: pairs}
+    pairs = {s: d for s, d in pairs.items() if d}
+    if not pairs:
+        raise ValueError("No introspective/non-introspective pairs to measure. ...")
+    torch.save({"meta": meta, "pairs": pairs}, pairs_path)
+    return pairs
 
 
+def load_attribution_inputs(args) -> SimpleNamespace:
+    """Everything an attribution method needs: the fine-tuned model, the training pairs
+    with their reference log-probs, and the measurement pairs."""
     run_dir = _run_dir(args)
     out_dir = run_dir / "attribution"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1300,30 +1338,38 @@ def run_attributions(args, ekfac = True, pba = True):
 
     # The same pairs, in the same order, as finetune trained on
     train_examples = _filter_fitting(json.loads(data_path.read_text())["train"], tokenizer, args.max_seq_len)
-    ref_logprobs = _load_ref_logprobs(args, _run_dir(args) / "adapter", train_examples)
+    ref_logprobs = _load_ref_logprobs(args, run_dir / "adapter", train_examples)
     train_dataset = DPODataset(train_examples, tokenizer, _get_model_turn_marker(), args.max_seq_len)
+    measurement_datapoints = _load_measurement_pairs(args, wrapper, tokenizer, is_instruct, out_dir)
 
-    tokenizer.padding_side = "left"
-    _, measurement_datapoints = introspective_examples(
-        wrapper, args, is_instruct=is_instruct, rejected_source=args.measurement_rejected,
+    return SimpleNamespace(
+        out_dir=out_dir, wrapper=wrapper, tokenizer=tokenizer, train_examples=train_examples,
+        train_dataset=train_dataset, ref_logprobs=ref_logprobs,
+        measurement_datapoints=measurement_datapoints,
     )
-    tokenizer.padding_side = "right"
-    if not isinstance(measurement_datapoints, dict):
-        measurement_datapoints = {args.measurement_rejected: measurement_datapoints}
-    measurement_datapoints = {s: d for s, d in measurement_datapoints.items() if d}
-    if not measurement_datapoints:
-        raise ValueError("No introspective/non-introspective pairs to measure. ...")
+
+
+def build_query_datasets(args, inputs) -> Dict[str, List[Dict]]:
+    """Tokenized measurement pairs with unsteered reference log-probs, per rejected source."""
+    return {src: attribution_examples(
+                inputs.wrapper, dps,
+                DPODataset(dps, inputs.tokenizer, _get_model_turn_marker(), args.max_seq_len))
+            for src, dps in inputs.measurement_datapoints.items()}
+
+
+def run_attributions(args, ekfac = True, pba = True):
+
+    inputs = load_attribution_inputs(args)
+    out_dir, wrapper = inputs.out_dir, inputs.wrapper
 
     results = {}
     if pba:   # before prepare_model touches the modules
-        results["pba"] = {src: run_pba(args, wrapper, train_examples, dps, out_dir, src)
-                          for src, dps in measurement_datapoints.items()}
+        results["pba"] = {src: run_pba(args, wrapper, inputs.train_examples, dps, out_dir, src)
+                          for src, dps in inputs.measurement_datapoints.items()}
     if ekfac:
-        query_datasets = {src: attribution_examples(
-                              wrapper, dps, DPODataset(dps, tokenizer, _get_model_turn_marker(), args.max_seq_len))
-                          for src, dps in measurement_datapoints.items()}
+        query_datasets = build_query_datasets(args, inputs)
         wrapper.model.eval()
-        ek = run_ekfac(args, wrapper, tokenizer, train_dataset, query_datasets, ref_logprobs)
+        ek = run_ekfac(args, wrapper, inputs.tokenizer, inputs.train_dataset, query_datasets, inputs.ref_logprobs)
         (out_dir / "ekfac_scores.json").write_text(json.dumps({s: v[0].tolist() for s, v in ek.items()}))
         results["ekfac"] = ek
     wrapper.cleanup()

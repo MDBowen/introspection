@@ -199,6 +199,7 @@ def main(argv=None):
     results = run_trackstar(args, ts_args, inputs.wrapper, inputs.tokenizer, inputs.train_dataset,
                             query_datasets, inputs.ref_logprobs)
     save_results(results, ts_args, inputs.train_examples, query_datasets, inputs.out_dir)
+    P.record_score_id(inputs.out_dir, "trackstar", inputs.query_set_id, results)
     inputs.wrapper.cleanup()
     return results
 

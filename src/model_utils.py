@@ -54,6 +54,12 @@ MODEL_NAME_MAP = {
     "olmo_sft": "allenai/Olmo-3.1-32B-Instruct-SFT",  # SFT stage
     "olmo_dpo": "allenai/Olmo-3.1-32B-Instruct-DPO",  # DPO stage
     "olmo_instruct": "allenai/Olmo-3.1-32B-Instruct",  # Final instruct model
+    # The same stages at 7B, and a 1B for cheap checks
+    "olmo_7b_base": "allenai/Olmo-3-1025-7B",
+    "olmo_7b_sft": "allenai/Olmo-3-7B-Instruct-SFT",
+    "olmo_7b_dpo": "allenai/Olmo-3-7B-Instruct-DPO",
+    "olmo_7b_instruct": "allenai/Olmo-3-7B-Instruct",
+    "olmo2_1b_sft": "allenai/OLMo-2-0425-1B-SFT",
 }
 
 # Models that come pre-quantized (skip BitsAndBytes quantization)

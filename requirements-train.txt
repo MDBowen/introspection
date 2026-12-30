@@ -3,13 +3,15 @@
 # torchvision and torchaudio, which can upgrade torch, so install with torch pinned:
 #   python -c "import torch; print('torch==' + torch.__version__)" > /tmp/torch-pin.txt
 #   pip install -r requirements-train.txt -c /tmp/torch-pin.txt
-transformers>=4.45
+transformers>=4.57   # first version with Olmo 3
 peft
 accelerate
 datasets
 python-dotenv
 tqdm
 matplotlib
+pandas        # attribution_plots.py
+scipy         # attribution_plots.py
 huggingface_hub
 openai        # LLM judge that sorts the measurement responses
 kronfluence   # EK-FAC attribution (prototype.py)

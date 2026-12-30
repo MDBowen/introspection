@@ -39,6 +39,16 @@ vast.ai, in a bash terminal or %%bash cells in Jupyter:
 
     # 3. watch (re-run the cell; use tail -f in a terminal)
     tail -n 20 /workspace/runs/train.log
+
+    # 4. once that has finished: same PROFILE and overrides (e.g. --n-dpo-examples) each time.
+    #    Attribution and the introspection eval need OPENAI_API_KEY for the LLM judge.
+    PROFILE=real python trackstar_attribution.py     # third attribution method
+    PROFILE=real python introspection_eval.py        # introspection score before / after training
+    PROFILE=real python strength_sweep.py            # identification vs forced identification by strength
+    PROFILE=real python attribution_plots.py         # graphs and top / bottom example files
+
+Another model: MODEL=olmo_7b_sft (or --model olmo_7b_sft) for every command above. Its
+outputs go to <output_dir>/<model>. For large models see "Attribution cost" in SMOKE.
 """
 import os
 import sys
@@ -104,7 +114,8 @@ DEFAULT_N_DPO = 100   # DPO pairs in the real profile; override with N_DPO_EXAMP
 # for a CPU smoke test. REAL below restores the values for an actual run.
 SMOKE = dict(
     # Model loading
-    model="Qwen/Qwen2.5-0.5B",      # original: "gemma3_27b_pt"; not in MODEL_NAME_MAP, so the HF path is used as-is
+    model="Qwen/Qwen2.5-0.5B",      # a Hugging Face path or a short name from MODEL_NAME_MAP (src/model_utils.py),
+                                    # e.g. "olmo_7b_sft" or "olmo_sft" (32B). original: "gemma3_27b_pt"
     device="auto",                  # "auto" = cuda if available, else cpu
     dtype="float32",                # forced to float32 on cpu
     quantization=None,              # None, "8bit" or "4bit" (bitsandbytes needs a GPU)
@@ -129,14 +140,14 @@ SMOKE = dict(
 
     # Mid-training introspection eval (0 = off)
     eval_introspection_every=0,
-    injection_layer=14,             # layer the concept vector is extracted at and injected into.
-                                    # original 37 was for Gemma 3 27B (62 layers); Qwen2.5-0.5B has 24, ~60% depth = 14
+    injection_layer=-1,             # layer the concept vector is extracted at and injected into. -1 = 60% depth:
+                                    # 14 for Qwen2.5-0.5B, 19 for Olmo 3 7B, 38 for 32B, 37 for Gemma 3 27B (as in the original)
     strength=4.0,
 
     # Probe-based attribution: layer whose activations build the behaviour vector and
     # score the pairs. Kept apart from injection_layer: there the activations mostly
     # reflect the injected vector itself, not the model's response to it.
-    pba_layer=20,                   # Qwen2.5-0.5B: ~85% depth
+    pba_layer=-1,                   # -1 = 85% depth: 20 for Qwen2.5-0.5B, 27 for Olmo 3 7B, 54 for 32B
 
     # Reproducibility: seeds the DPO subsample, the train/test split, the LoRA init and the batch order
     seed=0,
@@ -159,6 +170,13 @@ SMOKE = dict(
     # Rejected side of the EK-FAC measurement pairs: "steered" (a steered response that
     # missed the thought), "control" (the unsteered response) or "both" (one score set each)
     measurement_rejected="both",
+
+    # Attribution cost. EK-FAC needs a matrix per module dimension: about 70 GB in total for
+    # Olmo 3 7B and 650 GB for 32B, once on the GPU and more than twice that on disk.
+    attribution_methods="probe,ekfac",   # what prototype.py runs; TrackStar has its own script
+    attribution_layers="all",       # decoder layers EK-FAC and TrackStar score: "all", "20" or "20-31"
+    ekfac_partitions=1,             # split the modules into this many passes: less GPU memory, more time
+    ekfac_batch_size=16,            # pairs per batch when scoring
 )
 
 REAL = {
@@ -203,7 +221,8 @@ def _build_args(argv=None, quiet=False) -> SimpleNamespace:
     parser = argparse.ArgumentParser(description="DPO prototype. Every field of SMOKE is a flag.")
     parser.add_argument("--profile", default=None, choices=sorted(PROFILES))
     for key in SMOKE:
-        parser.add_argument("--" + key.replace("_", "-"), dest=key, default=None, type=str)
+        text = f"Hugging Face path or one of: {', '.join(MODEL_NAME_MAP)}" if key == "model" else None
+        parser.add_argument("--" + key.replace("_", "-"), dest=key, default=None, type=str, help=text)
     cli, unknown = parser.parse_known_args(argv)
     if unknown and not quiet and "ipykernel" not in sys.modules:
         print(f"Ignoring unknown arguments: {unknown}")
@@ -241,7 +260,24 @@ def _output_root() -> Path:
 
 
 def _run_dir(args) -> Path:
-    return _output_root() / args.output_dir
+    """Each model has its own run folder, so that they don't overwrite each other's adapter
+    and scores. The default model stays at the top level, where earlier runs are."""
+    base = _output_root() / args.output_dir
+    return base if args.model == SMOKE["model"] else base / args.model.replace("/", "_")
+
+
+def resolve_layers(args) -> None:
+    """Replace a layer of -1 by its depth in the chosen model. Only reads the model's config."""
+    depths = {"injection_layer": 0.6, "pba_layer": 0.85}
+    if all(getattr(args, k) >= 0 for k in depths):
+        return
+    from transformers import AutoConfig
+    config = AutoConfig.from_pretrained(MODEL_NAME_MAP.get(args.model, args.model), trust_remote_code=True)
+    n_layers = getattr(config, "text_config", config).num_hidden_layers
+    for key, depth in depths.items():
+        if getattr(args, key) < 0:
+            setattr(args, key, int(depth * n_layers))
+    print(f"{args.model}: {n_layers} layers, injection_layer={args.injection_layer}, pba_layer={args.pba_layer}")
 
 
 def _full_model_dir(args) -> Path:
@@ -468,18 +504,13 @@ class DPODataset(Dataset):
         chosen_ids = chosen_tok["input_ids"].squeeze(0)
         rejected_ids = rejected_tok["input_ids"].squeeze(0)
 
-        marker_ids = self.tokenizer(self.model_turn_marker, add_special_tokens=False)['input_ids']
-        marker_len = len(marker_ids)
+        # Count prompt tokens rather than search for the turn marker: a response that starts with
+        # a newline merges with the marker's own, and the prompt would then not be masked.
+        n_prompt = len(self.tokenizer(prompt, add_special_tokens=False)["input_ids"])
 
         def _make_labels(ids):
             labels = ids.clone()
-            ids_list = ids.tolist()
-            boundary = 0
-            for pos in range(len(ids_list) - marker_len, -1, -1):
-                if ids_list[pos:pos + marker_len] == marker_ids:
-                    boundary = pos + marker_len
-                    break
-            labels[:boundary] = -100
+            labels[:n_prompt] = -100
             return labels
 
         return {
@@ -612,8 +643,12 @@ def _ref_fingerprint(args, train_examples) -> str:
     The cache is keyed by position in train_examples, so it is only valid for
     exactly the same examples in the same order (and the same model).
     """
+    # The old label masking went wrong for these, so log-probs cached with it can't be reused
+    marker = _get_model_turn_marker()
+    remasked = any(ex[s].lstrip(" ").startswith("\n") or marker in ex[s]
+                   for ex in train_examples for s in ("chosen", "rejected"))
     return hashlib.sha256(json.dumps(
-        [args.model, args.max_seq_len]
+        [args.model, args.max_seq_len] + (["labels-v2"] if remasked else [])
         + [[ex["formatted_prompt"], ex["chosen"], ex["rejected"]] for ex in train_examples]
     ).encode()).hexdigest()
 
@@ -1111,17 +1146,47 @@ def load_finetuned_model(args):
     return wrapper
     
 
-def run_ekfac(args, wrapper, tokenizer, train_dataset, query_datasets, ref_logprobs):
+def _print_ekfac_size(model, module_names, n_parts) -> None:
+    """EK-FAC keeps an [in, in] and an [out, out] float32 matrix per module."""
+    # prepare_model wraps each Linear, whose weight is then at <name>.original_module
+    modules = [getattr(m, "original_module", m) for m in map(model.get_submodule, module_names)]
+    dims = [(m.in_features + (m.bias is not None), m.out_features) for m in modules]
+    cov = sum(4 * (i * i + o * o) for i, o in dims) / 1e9
+    grad = sum(4 * i * o for i, o in dims) / 1e9
+    print(f"  EK-FAC over {len(dims)} modules: about {cov / n_parts:.0f} GB of GPU memory besides the model and "
+          f"batch, {2 * cov + grad:.0f} GB of disk")
+    if torch.cuda.is_available():
+        free = torch.cuda.mem_get_info()[0] / 1e9
+        if cov / n_parts > 0.8 * free:
+            print(f"  Warning: only {free:.0f} GB of GPU memory is free. Raise --ekfac-partitions or "
+                  f"narrow --attribution-layers.")
+
+
+def _check_single_device(model) -> None:
+    devices = {p.device for p in model.parameters()}
+    if len(devices) > 1:
+        raise RuntimeError(f"The model is spread over {sorted(map(str, devices))}, but kronfluence needs it on one GPU. "
+                           f"If it fits on one, set CUDA_VISIBLE_DEVICES=0. Otherwise use "
+                           f"--attribution-methods probe, and TrackStar for the gradient-based scores.")
+
+
+def run_ekfac(args, wrapper, tokenizer, train_dataset, query_datasets, ref_logprobs, cache_id):
 
     model = wrapper.model
     task = AttributionTask(args, wrapper)
     model = prepare_model(model, task)
     run_dir = _run_dir(args)
     out_dir = run_dir / "attribution"
+    n_parts = args.ekfac_partitions
+    _print_ekfac_size(model, task.get_influence_tracked_modules(), n_parts)
+    if n_parts > 1:   # kronfluence refuses to reuse factors fitted with other arguments
+        cache_id = f"{cache_id}_{n_parts}parts"
     # Do i need to compile??
 
+    # kronfluence reuses saved factors and scores without checking what they were computed
+    # from, so each fine-tuning run + query set (cache_id) gets its own folder.
     analyzer = Analyzer(analysis_name=args.model.replace("/", "_"), model=model, task=task,
-                    profile=False, output_dir=str(out_dir / "kronfluence"))
+                    profile=False, output_dir=str(out_dir / "kronfluence" / cache_id))
 
     FACTOR_STRATEGY = "ekfac"
 
@@ -1132,6 +1197,7 @@ def run_ekfac(args, wrapper, tokenizer, train_dataset, query_datasets, ref_logpr
 
     factors_name = FACTOR_STRATEGY
     factor_args = FactorArguments(strategy=FACTOR_STRATEGY, use_empirical_fisher=True) # use empirical fisher is false by default.
+    factor_args.covariance_module_partitions = factor_args.lambda_module_partitions = n_parts
 
     USE_HALF_PRECISION = False
     USE_COMPILE = False
@@ -1154,8 +1220,7 @@ def run_ekfac(args, wrapper, tokenizer, train_dataset, query_datasets, ref_logpr
     score_args = ScoreArguments()
     scores_name = factor_args.strategy
 
-    QUERY_BATCH_SIZE = 16
-    TRAIN_BATCH_SIZE = 16
+    QUERY_BATCH_SIZE = TRAIN_BATCH_SIZE = args.ekfac_batch_size
     COMPUTE_PER_TOKEN_SCORES = False
     QUERY_GRADIENT_RANK = -1
 
@@ -1174,6 +1239,7 @@ def run_ekfac(args, wrapper, tokenizer, train_dataset, query_datasets, ref_logpr
         scores_name += f"_qlr{rank}"
 
     score_args.aggregate_query_gradients = True
+    score_args.module_partitions = n_parts
 
     ekfac_results = {}
     for source, query_dataset in query_datasets.items():
@@ -1286,6 +1352,34 @@ def finetune(args, data_path: Path):
 
     print("\n Finetuning complete!")
 
+def _measurement_meta(args) -> Dict:
+    """The fine-tuning run and settings the measurement pairs depend on."""
+    return {
+        "finetune": json.loads((_full_model_dir(args) / "finetune_info.json").read_text()),
+        **{k: getattr(args, k) for k in ("model", "injection_layer", "strength",
+                                         "max_seq_len", "measurement_rejected")},
+    }
+
+
+def _query_set_id(args, pairs: Dict[str, List[Dict]]) -> str:
+    """Short hash of the fine-tuning run, the measurement pairs and the loss settings.
+
+    Scores from two methods are only comparable if they share this ID.
+    """
+    texts = {src: [[dp[k] for k in ("formatted_prompt", "chosen", "rejected", "concept", "trial")] for dp in dps]
+             for src, dps in pairs.items()}
+    return hashlib.sha256(json.dumps(
+        [_measurement_meta(args), args.dpo_beta, args.attribution_layers, texts]).encode()).hexdigest()[:12]
+
+
+def record_score_id(out_dir: Path, method: str, query_set_id: str, sources) -> None:
+    """Note which query set a method's saved scores belong to (checked by attribution_plots.py)."""
+    path = out_dir / "score_ids.json"
+    ids = json.loads(path.read_text()) if path.exists() else {}
+    ids[method] = {"id": query_set_id, "sources": list(sources)}
+    path.write_text(json.dumps(ids, indent=2))
+
+
 def _load_measurement_pairs(args, wrapper, tokenizer, is_instruct, out_dir: Path) -> Dict[str, List[Dict]]:
     """Measurement pairs per rejected source, generated once and then reused.
 
@@ -1295,11 +1389,7 @@ def _load_measurement_pairs(args, wrapper, tokenizer, is_instruct, out_dir: Path
     or with --overwrite.
     """
     pairs_path = out_dir / "measurement_pairs.pt"
-    meta = {
-        "finetune": json.loads((_full_model_dir(args) / "finetune_info.json").read_text()),
-        **{k: getattr(args, k) for k in ("model", "injection_layer", "strength",
-                                         "max_seq_len", "measurement_rejected")},
-    }
+    meta = _measurement_meta(args)
     if pairs_path.exists() and not args.overwrite:
         saved = torch.load(pairs_path, map_location="cpu", weights_only=True)
         if saved["meta"] == meta:
@@ -1324,6 +1414,7 @@ def _load_measurement_pairs(args, wrapper, tokenizer, is_instruct, out_dir: Path
 def load_attribution_inputs(args) -> SimpleNamespace:
     """Everything an attribution method needs: the fine-tuned model, the training pairs
     with their reference log-probs, and the measurement pairs."""
+    resolve_layers(args)
     run_dir = _run_dir(args)
     out_dir = run_dir / "attribution"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1346,6 +1437,7 @@ def load_attribution_inputs(args) -> SimpleNamespace:
         out_dir=out_dir, wrapper=wrapper, tokenizer=tokenizer, train_examples=train_examples,
         train_dataset=train_dataset, ref_logprobs=ref_logprobs,
         measurement_datapoints=measurement_datapoints,
+        query_set_id=_query_set_id(args, measurement_datapoints),
     )
 
 
@@ -1357,20 +1449,31 @@ def build_query_datasets(args, inputs) -> Dict[str, List[Dict]]:
             for src, dps in inputs.measurement_datapoints.items()}
 
 
-def run_attributions(args, ekfac = True, pba = True):
+def run_attributions(args, ekfac = None, pba = None):
+    """ekfac and pba default to whether args.attribution_methods names them."""
+    methods = {m.strip() for m in args.attribution_methods.split(",")}
+    if not methods <= {"probe", "ekfac"}:
+        raise ValueError(f"attribution_methods: expected probe and/or ekfac, got {args.attribution_methods!r}")
+    ekfac = "ekfac" in methods if ekfac is None else ekfac
+    pba = "probe" in methods if pba is None else pba
 
     inputs = load_attribution_inputs(args)
     out_dir, wrapper = inputs.out_dir, inputs.wrapper
+    if ekfac:
+        _check_single_device(wrapper.model)   # now rather than after the probe
 
     results = {}
     if pba:   # before prepare_model touches the modules
         results["pba"] = {src: run_pba(args, wrapper, inputs.train_examples, dps, out_dir, src)
                           for src, dps in inputs.measurement_datapoints.items()}
+        record_score_id(out_dir, "probe", inputs.query_set_id, results["pba"])
     if ekfac:
         query_datasets = build_query_datasets(args, inputs)
         wrapper.model.eval()
-        ek = run_ekfac(args, wrapper, inputs.tokenizer, inputs.train_dataset, query_datasets, inputs.ref_logprobs)
+        ek = run_ekfac(args, wrapper, inputs.tokenizer, inputs.train_dataset, query_datasets, inputs.ref_logprobs,
+                       inputs.query_set_id)
         (out_dir / "ekfac_scores.json").write_text(json.dumps({s: v[0].tolist() for s, v in ek.items()}))
+        record_score_id(out_dir, "ekfac", inputs.query_set_id, ek)
         results["ekfac"] = ek
     wrapper.cleanup()
     return results
@@ -1381,6 +1484,7 @@ def run_experiment(args):
     """Run the pipeline stages chosen by args.stage: data -> train -> attribution."""
     if args.stage not in ("all", "data", "train", "attribution"):
         raise ValueError(f"stage must be all, data, train or attribution, got {args.stage!r}")
+    resolve_layers(args)
     run_dir = _run_dir(args)
     run_dir.mkdir(parents=True, exist_ok=True)
     config = vars(args)

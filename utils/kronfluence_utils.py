@@ -9,14 +9,29 @@ from kronfluence.task import Task
 from utils.model_utils import _compute_dpo_logprobs
 
 
-def _tracked_module_names(model: nn.Module) -> Optional[List[str]]:
-    """Linear modules kronfluence should track.
+def _parse_layers(spec: str, n_layers: int) -> range:
+    """"all", one layer ("20") or an inclusive range ("20-31")."""
+    if str(spec).lower() == "all":
+        return range(n_layers)
+    first, _, last = str(spec).partition("-")
+    layers = range(int(first), int(last or first) + 1)
+    if not layers or layers[-1] >= n_layers:
+        raise ValueError(f"attribution_layers={spec!r}: need layers within 0-{n_layers - 1}")
+    return layers
+
+
+def _tracked_module_names(model: nn.Module, layers: range) -> Optional[List[str]]:
+    """Linear modules in the given decoder layers that kronfluence should track.
 
     LoRA modules if the model has them; otherwise every Linear inside the decoder
     layers. lm_head and the embeddings are left out: an EK-FAC covariance over the
     vocabulary dimension does not fit in memory.
     """
-    linears = [n for n, m in model.named_modules() if isinstance(m, nn.Linear)]
+    def layer_of(name):
+        return int(name.split(".layers.")[1].split(".")[0]) if ".layers." in name else None
+
+    linears = [n for n, m in model.named_modules()
+               if isinstance(m, nn.Linear) and (layer_of(n) is None or layer_of(n) in layers)]
     lora = [n for n in linears if "lora_" in n]
     if lora:
         return lora
@@ -32,7 +47,8 @@ class AttributionTask(Task):
         self.strength = args.strength
         self.model_wrapper = model_wrapper
         # Computed before prepare_model wraps the modules; the names stay the same.
-        self._tracked_modules = _tracked_module_names(model_wrapper.model)
+        self._tracked_modules = _tracked_module_names(
+            model_wrapper.model, _parse_layers(args.attribution_layers, model_wrapper.n_layers))
 
     @contextmanager
     def _steering_hooks(self, batch):

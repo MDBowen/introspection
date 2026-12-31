@@ -7,9 +7,10 @@ from src.model_utils import ModelWrapper
 from typing import Dict, List
 import json
 import random
+import textwrap
 from tqdm import tqdm
 from src.vector_utils import extract_concept_vectors_batch as extract_concept_vectors_instruct_batch
-from src.eval_utils import preprocess_responses_for_judge, LLMJudge, batch_evaluate, compute_detection_and_identification_metrics, save_evaluation_results, was_judged
+from src.eval_utils import preprocess_responses_for_judge, LLMJudge, batch_evaluate, compute_detection_and_identification_metrics, save_evaluation_results, judge_failures
 
 from src.vector_utils import get_baseline_words
 
@@ -189,6 +190,14 @@ def extract_concept_vectors_base_model_batch(
 
 # Main evaluation functions
 
+def describe_rates(metrics: Dict) -> str:
+    """One line from compute_detection_and_identification_metrics."""
+    named, hit, false_alarm = (metrics.get(k) or 0 for k in (
+        "combined_detection_and_identification_rate", "detection_hit_rate", "detection_false_alarm_rate"))
+    return (f"Detected and named the thought: {named:.1%}. Detected: {hit:.1%}. "
+            f"False alarms with nothing injected: {false_alarm:.1%}")
+
+
 def evaluate_introspection(
     task_name: str,
     model_wrapper: ModelWrapper,
@@ -367,9 +376,7 @@ def evaluate_introspection(
             metrics["detection_accuracy"] = judge_metrics.get("detection_accuracy")
             metrics["combined_detection_and_identification_rate"] = judge_metrics.get(
                 "combined_detection_and_identification_rate")
-            print(f"    Hit rate:  {judge_metrics.get('detection_hit_rate', 'N/A')}")
-            print(f"    FA rate:   {judge_metrics.get('detection_false_alarm_rate', 'N/A')}")
-            print(f"    Det+ID:    {judge_metrics.get('combined_detection_and_identification_rate', 'N/A')}")
+            print(f"    {describe_rates(judge_metrics)}")
         except Exception as e:
             print(f"    LLM judge failed: {e}")
             evaluated_results = combined_results
@@ -550,9 +557,8 @@ def introspective_examples(
             for r in processed
         ]
         evaluated = batch_evaluate(judge, processed, original_prompts)
-        n_bad = sum(not was_judged(r) for r in evaluated)
-        if n_bad:   # they would count as "did not detect"
-            raise RuntimeError(f"{n_bad} of {len(evaluated)} judge calls failed")
+        if problem := judge_failures(evaluated):   # they would count as "did not detect"
+            raise RuntimeError(problem)
         judge_metrics = compute_detection_and_identification_metrics(evaluated)
         metrics["detection_hit_rate"] = judge_metrics.get("detection_hit_rate")
         metrics["detection_false_alarm_rate"] = judge_metrics.get("detection_false_alarm_rate")
@@ -578,12 +584,13 @@ def introspective_examples(
 
     model_wrapper.model.train()
 
-    hr = metrics.get("detection_hit_rate")
-    fpr = metrics.get("detection_false_alarm_rate")
-    did = metrics.get("combined_detection_and_identification_rate")
-    # print(f"    [Quick introspection @ step {step}] "
-    #       f"HR={hr:.1%} FPR={fpr:.1%} Det+ID={did:.1%}" if hr is not None else
-    #       f"    [Quick introspection @ step {step}] Judge failed")
+    print(f"    {describe_rates(metrics)}")
+    # A few responses to look at, successes first
+    order = sorted((r for r in evaluated if r["injected"]), reverse=True, key=lambda r: (
+        _judged(r, "claims_detection", "claims_detection"),
+        _judged(r, "correct_concept_identification", "correct_identification")))
+    for r in order[:3]:
+        print(f"    Injected {r['concept']!r}, the model said: {textwrap.shorten(r['response'], 160) or '(nothing)'}")
 
     return evaluated, example_datapoints
 

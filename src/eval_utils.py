@@ -9,6 +9,7 @@ This module handles:
 
 import openai
 import os
+from collections import Counter
 from typing import List, Dict, Optional, Tuple
 from dataclasses import dataclass
 import json
@@ -429,6 +430,18 @@ def was_judged(result: Dict) -> bool:
     return all(x and not str(x).startswith("ERROR") for x in raw)
 
 
+def judge_failures(results: List[Dict]) -> Optional[str]:
+    """None if every judge call worked, otherwise how many failed and the most common reason."""
+    failed = [r for r in results if not was_judged(r)]
+    if not failed:
+        return None
+    raw = [str(e.get("raw_response") or "") for r in failed for e in r.get("evaluations", {}).values()
+           if isinstance(e, dict)]
+    reasons = Counter(x[:300] for x in raw if x.startswith("ERROR"))
+    reason = reasons.most_common(1)[0][0] if reasons else "the judge gave no answer"
+    return f"The judge failed on {len(failed)} of {len(results)} responses. Most common reason: {reason}"
+
+
 class LLMJudge:
     """LLM-based judge for evaluating responses using OpenAI API."""
 
@@ -461,6 +474,12 @@ class LLMJudge:
 
         self.client = openai.OpenAI(api_key=self.api_key)
         self.async_client = openai.AsyncOpenAI(api_key=self.api_key)
+
+    def _note_retry(self, error) -> None:
+        """Say so the first time a batch has to retry; the progress bar only looks slow."""
+        if not getattr(self, "_retry_noted", False):
+            self._retry_noted = True
+            tqdm.write(f"  Judge call failed, retrying (further retries aren't shown): {str(error)[:200]}")
 
     def _model_kwargs(self) -> Dict:
         """GPT-5 and later reason first: that counts towards their token limit, and they
@@ -519,6 +538,7 @@ class LLMJudge:
                 return response.choices[0].message.content
             except asyncio.TimeoutError:
                 last_error = Exception(f"Request timeout after {timeout}s")
+                self._note_retry(last_error)
                 if attempt < max_retries - 1:
                     # Exponential backoff: 1s, 2s, 4s
                     wait_time = 2 ** attempt
@@ -528,6 +548,7 @@ class LLMJudge:
                     raise last_error
             except (openai.APIConnectionError, openai.RateLimitError, openai.APITimeoutError) as e:
                 last_error = e
+                self._note_retry(e)
                 if attempt < max_retries - 1:
                     # Exponential backoff: 1s, 2s, 4s
                     wait_time = 2 ** attempt
@@ -566,6 +587,7 @@ class LLMJudge:
             List of judge responses
         """
         all_responses = []
+        self._retry_noted = False
 
         # Process all chunks in a single event loop with a single async client
         async def run_all_chunks():

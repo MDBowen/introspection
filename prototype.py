@@ -79,6 +79,7 @@ import argparse
 import functools
 import hashlib
 import json
+import logging
 import math
 import random
 import shutil
@@ -472,9 +473,6 @@ def generate_task_data_dpo_external(
             "preference_type": sample.get('preference_type', 'unknown'),
         })
 
-    print(f"  DPO external: {len(examples)} usable preference pairs (skipped {skipped})")
-    print(f'Example pair: {examples[0]["formatted_prompt"] + examples[0]["chosen"] + _MODEL_TOKENIZER.eos_token}')
-
     if n_examples > 0:
         if len(examples) < n_examples:
             print(f"    Warning: only {len(examples)} usable pairs, fewer than the {n_examples} asked for")
@@ -482,6 +480,8 @@ def generate_task_data_dpo_external(
 
     print(f"  DPO external: {len(examples)} preference pairs (skipped {skipped})")
     if examples:
+        text = examples[0]["formatted_prompt"] + examples[0]["chosen"] + _MODEL_TOKENIZER.eos_token
+        print(f"  Example pair: {text if len(text) <= 600 else text[:300] + ' [...] ' + text[-300:]}")
         pref_types = Counter(e['preference_type'] for e in examples)
         print(f"    Preference types: {dict(pref_types)}")
 
@@ -967,6 +967,9 @@ def _train_dpo(model_wrapper, model, tokenizer, train_examples, test_examples,
             group_size = min(accum, n_batches - group_start)   # short last group at epoch end
 
             loss, chosen_r, rejected_r = compute_dpo_loss(batch, batch_indices=batch["example_indices"])
+            if not math.isfinite(loss.item()):
+                raise RuntimeError(f"Training diverged: the loss is {loss.item()} at step {global_step + 1}. "
+                                   f"Try a lower learning rate than {args.lr:g}.")
             (loss / group_size).backward()
             step_loss += loss.item() / group_size
             step_chosen.append(chosen_r.float().cpu())
@@ -1042,6 +1045,11 @@ def _train_dpo(model_wrapper, model, tokenizer, train_examples, test_examples,
     plt.close(fig)
 
     print(f"\nTraining completed. Adapter for model saved to {adapter_dir}.")
+    if train_loss_history:
+        k = min(10, max(1, len(train_loss_history) // 2))   # single steps are noisy
+        first, last = (sum(l for _, l in part) / k for part in (train_loss_history[:k], train_loss_history[-k:]))
+        print(f"  Training loss: {first:.4f} at the start, {last:.4f} at the end (means of {k} steps)"
+              + (f". Best validation loss: {best_val_loss:.4f} at step {best_step}" if val_loss_history else ""))
 
 
 ### Main process functions
@@ -1196,6 +1204,26 @@ def _check_single_device(model) -> None:
                            f"--attribution-methods probe, and TrackStar for the gradient-based scores.")
 
 
+def show_kronfluence_messages() -> None:
+    """Print which part kronfluence is on and how long each took. Set here rather than with its
+    log_level argument, which would change the level for every library."""
+    logger = logging.getLogger("kronfluence")
+    if not logger.handlers:
+        handler = logging.StreamHandler(sys.stdout)
+        handler.setFormatter(logging.Formatter("  [EK-FAC %(asctime)s] %(message).300s", "%H:%M"))
+        logger.addHandler(handler)
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
+
+
+def print_scores(method: str, source: str, scores) -> None:
+    """One line to see whether a method's scores look sane."""
+    ok = sorted(s for s in scores if math.isfinite(s))
+    spread = f"lowest {ok[0]:.3g}, median {ok[len(ok) // 2]:.3g}, highest {ok[-1]:.3g}" if ok else "none usable"
+    bad = f". WARNING: {len(scores) - len(ok)} are NaN or infinite" if len(ok) < len(scores) else ""
+    print(f"  {method} scores of {len(scores)} pairs ({source} queries): {spread}{bad}")
+
+
 def run_ekfac(args, wrapper, tokenizer, train_dataset, query_datasets, ref_logprobs, cache_id):
 
     model = wrapper.model
@@ -1216,6 +1244,7 @@ def run_ekfac(args, wrapper, tokenizer, train_dataset, query_datasets, ref_logpr
 
     # kronfluence reuses saved factors and scores without checking what they were computed
     # from, so each fine-tuning run + query set (cache_id) gets its own folder.
+    show_kronfluence_messages()
     analyzer = Analyzer(analysis_name=args.model.replace("/", "_"), model=model, task=task,
                     profile=False, output_dir=str(out_dir / "kronfluence" / cache_id))
 
@@ -1307,6 +1336,7 @@ def run_pba(args, wrapper, train_examples, behaviour_datapoints, out_dir, source
     (out_dir / f"probe_scores_rej_{source}.json").write_text(json.dumps(
         {"layer": args.pba_layer, "n_behaviour_pairs": len(behaviour_datapoints),
          "results": results}, indent=2))
+    print_scores("Probe", source, [r["score"] for r in results])
     return results
 
 def add_lora(model, args):
@@ -1416,7 +1446,8 @@ def record_score_id(out_dir: Path, method: str, inputs, sources) -> None:
     One file per method, as methods may run side by side."""
     path = out_dir / "score_ids" / f"{method}.json"
     path.parent.mkdir(exist_ok=True)
-    path.write_text(json.dumps({"id": inputs.query_set_id, "queries": inputs.query_kind, "sources": list(sources)}))
+    path.write_text(json.dumps({"id": inputs.query_set_id, "queries": inputs.query_kind, "sources": list(sources),
+                                "n_queries": {s: len(d) for s, d in inputs.measurement_datapoints.items()}}))
 
 
 def _load_measurement_pairs(args, wrapper, tokenizer, is_instruct, out_dir: Path):
@@ -1462,6 +1493,8 @@ def _load_measurement_pairs(args, wrapper, tokenizer, is_instruct, out_dir: Path
         raise ValueError("The model gave no introspective/non-introspective pairs to measure. Try another strength or "
                          "injection layer, or measurement_source=auto or written.")
     torch.save({"meta": meta, "kind": kind, "pairs": pairs}, pairs_path)
+    print(f"  Query pairs: {', '.join(f'{len(d)} {s}' for s, d in pairs.items())} "
+          f"({'written answers' if kind == 'written' else 'own responses of the model'})")
     return pairs, kind
 
 
@@ -1529,6 +1562,8 @@ def run_attributions(args, ekfac = None, pba = None):
                        inputs.query_set_id)
         (out_dir / "ekfac_scores.json").write_text(json.dumps({s: v[0].tolist() for s, v in ek.items()}))
         record_score_id(out_dir, "ekfac", inputs, ek)
+        for src, v in ek.items():
+            print_scores("EK-FAC", src, v[0].tolist())
         results["ekfac"] = ek
     wrapper.cleanup()
     return results

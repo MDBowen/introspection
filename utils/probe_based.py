@@ -14,6 +14,7 @@ mixing them compares activations from different models.
 With the repo's ModelWrapper, pass wrapper.model and wrapper.tokenizer.
 """
 import torch
+from tqdm import tqdm
 
 
 def datapoints_from_examples(examples):
@@ -110,7 +111,7 @@ def run_test_attribution(args, model, tokenizer, test_datapoints, behaviour_data
     pba.build_behaviour_vector(behaviour_datapoints, l)
 
     similarity_data = []
-    for i, datapoint in enumerate(test_datapoints):
+    for i, datapoint in enumerate(tqdm(test_datapoints, desc="  Probe scores")):
         similarity_data.append((pba.datapoint_score(datapoint, l), i, datapoint))
 
     similarity_data.sort(key=lambda x: x[0], reverse=True)

@@ -7,7 +7,8 @@ Takes every prototype.py flag, and passes them to each step. Each step is its ow
 one GPU. Training comes first and uses one GPU; the steps after it run side by side if there
 are more, so more than two GPUs save little time.
 
-Logs go to <run>/logs/<step>.log. Run the same command again to continue: finished steps are
+Prints how far each running step is once a minute, and the main results at the end. Full
+logs go to <run>/logs/<step>.log. Run the same command again to continue: finished steps are
 skipped, and a changed setting reruns them. If a step fails, the ones that don't depend on
 it still run.
 
@@ -18,6 +19,7 @@ import prototype as P   # first: loads .env
 import argparse
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -67,10 +69,27 @@ def build_steps(settings: dict, n_validate: int) -> List[Step]:
     return steps
 
 
-def run_steps(steps: List[Step], gpus: List[str], log_dir: Path, poll: float = 2.0) -> dict:
-    """{step: "done", "failed" or "skipped"}. gpus: values for CUDA_VISIBLE_DEVICES, one per step at a time."""
+def last_lines(path: Path, n: int) -> List[str]:
+    """The last n non-empty lines of a log. A progress bar redraws its line after a \\r: each redraw counts as one."""
+    with open(path, "rb") as f:
+        f.seek(max(0, path.stat().st_size - 20_000))
+        text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", f.read().decode(errors="replace"))
+    return [x.strip() if n == 1 else x.rstrip() for x in re.split(r"[\r\n]+", text) if x.strip()][-n:]
+
+
+def run_steps(steps: List[Step], gpus: List[str], log_dir: Path, poll: float = 2.0,
+              report_every: float = 60, quiet_after: float = 600) -> dict:
+    """{step: "done", "failed" or "skipped"}. gpus: values for CUDA_VISIBLE_DEVICES, one per step at a time.
+
+    Every report_every seconds, prints the last log line of each running step. A log unchanged
+    for quiet_after seconds is pointed out, but nothing is stopped.
+    """
     log_dir.mkdir(parents=True, exist_ok=True)
-    status, running, free, rerun = {}, {}, list(gpus), set()
+    status, running, free, rerun, minutes = {}, {}, list(gpus), set(), {}
+    last_report = time.time()
+
+    def say(text):
+        print(f"  {time.strftime('%H:%M')}  {text}", flush=True)
 
     def marker(step):
         return log_dir / f"{step.name}.done"
@@ -85,14 +104,14 @@ def run_steps(steps: List[Step], gpus: List[str], log_dir: Path, poll: float = 2
                     continue
                 if any(status.get(n) in ("failed", "skipped") for n in step.needs):
                     status[step.name] = "skipped"
-                    print(f"  {step.name}: skipped, it needs {' and '.join(step.needs)}")
+                    say(f"{step.name}: skipped, it needs {' and '.join(step.needs)}")
                     continue
                 if not all(n in status for n in [*step.needs, *step.after]):
                     continue
                 if (step.gpu and marker(step).exists() and marker(step).read_text() == wanted(step)
                         and not rerun & set(step.needs)):
                     status[step.name] = "done"
-                    print(f"  {step.name}: already finished")
+                    say(f"{step.name}: already finished")
                     continue
                 if step.gpu and not free:
                     continue
@@ -104,7 +123,7 @@ def run_steps(steps: List[Step], gpus: List[str], log_dir: Path, poll: float = 2
                     [sys.executable, "-u", *step.command], cwd=P.ROOT, stdout=log, stderr=subprocess.STDOUT,
                     env={**os.environ, "CUDA_VISIBLE_DEVICES": gpu, "TOKENIZERS_PARALLELISM": "false"})
                 running[step.name] = (step, process, gpu, log, time.time())
-                print(f"  {step.name}: started{f' on GPU {gpu}' if gpu else ''} ({log.name})")
+                say(f"{step.name}: started{f' on GPU {gpu}' if gpu else ''} ({log.name})")
             for name, (step, process, gpu, log, start) in list(running.items()):
                 if process.poll() is None:
                     continue
@@ -116,14 +135,26 @@ def run_steps(steps: List[Step], gpus: List[str], log_dir: Path, poll: float = 2
                 status[name] = "done" if ok else "failed"
                 if ok:
                     marker(step).write_text(wanted(step))
-                print(f"  {name}: {status[name]} after {(time.time() - start) / 60:.1f} min")
+                minutes[name] = (time.time() - start) / 60
+                say(f"{name}: {status[name]} after {minutes[name]:.1f} min")
                 if not ok:
-                    print("    " + "\n    ".join(Path(log.name).read_text(errors="replace").splitlines()[-8:]))
+                    print("    " + "\n    ".join(last_lines(Path(log.name), 12)), flush=True)
+            if running and time.time() - last_report >= report_every:
+                last_report = time.time()
+                for name, (_, _, gpu, log, start) in running.items():
+                    line = (last_lines(Path(log.name), 1) or ["no output yet"])[0]
+                    quiet = time.time() - Path(log.name).stat().st_mtime
+                    say(f"{name} ({f'GPU {gpu}, ' if gpu else ''}{(time.time() - start) / 60:.0f} min): {line[:160]}"
+                        + (f"  [no new output for {quiet / 60:.0f} min]" if quiet >= quiet_after else ""))
             if running:
                 time.sleep(poll)
     finally:   # also on Ctrl-C
         for _, process, *_ in running.values():
             process.terminate()
+    print("\nSteps:")
+    for step in steps:
+        took = f"{minutes[step.name]:.1f} min" if step.name in minutes else ""
+        print(f"  {step.name:<20}{status[step.name]:<9}{took:>10}")
     return status
 
 
@@ -249,13 +280,17 @@ def main():
         print("Preflight checks:")
         preflight(args, gpus, run_dir)
 
-    print("Steps:")
+    print("Running:")
     settings = {k: v for k, v in vars(args).items() if k not in ("stage", "overwrite", "device")}
     steps = build_steps(settings, len(gpus) if opts.validate else 0)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit("Stopped"))   # so that kill also stops the steps
     status = run_steps(steps, gpus or [""], run_dir / "logs")
     bad = [n for n, s in status.items() if s != "done"]
-    print(f"\nGraphs: {run_dir / 'attribution' / 'plots'}" if status["plots"] == "done" else "\nNo graphs were made")
+    if status["plots"] == "done":
+        print(f"\nResults:\n{(run_dir / 'attribution' / 'summary.txt').read_text()}"
+              f"\nGraphs: {run_dir / 'attribution' / 'plots'}")
+    else:
+        print("\nNo graphs were made")
     if bad:
         raise SystemExit(f"Not finished: {', '.join(bad)}. See {run_dir / 'logs'}; the same command continues from here.")
 

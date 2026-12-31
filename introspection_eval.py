@@ -23,7 +23,7 @@ from types import SimpleNamespace
 
 import torch
 
-from src.eval_utils import judge_model, was_judged
+from src.eval_utils import judge_failures, judge_model
 from src.model_utils import load_model
 from utils.introspection_tools import (DEFAULT_EVAL_MAX_TOKENS, DEFAULT_EVAL_TEMPERATURE,
                                        DEFAULT_TEST_CONCEPTS, evaluate_introspection)
@@ -63,8 +63,8 @@ def check_judged(task_dir: Path) -> None:
     results_path = task_dir / "results.json"
     results = json.loads(results_path.read_text())["results"]
 
-    n_bad = sum(not was_judged(r) for r in results)
-    if not n_bad:
+    problem = judge_failures(results)
+    if not problem:
         return
     raw = [{**{k: v for k, v in r.items() if k not in ("evaluations", "full_response")},
             "response": r.get("full_response", r["response"])} for r in results]
@@ -75,8 +75,7 @@ def check_judged(task_dir: Path) -> None:
         "control_results": [r for r in raw if not r["injected"]],
     }, indent=2))
     set_aside(results_path)
-    raise RuntimeError(f"The judge failed on {n_bad} of {len(results)} responses in {task_dir}. "
-                       f"The responses are kept: run this again to repeat only the judging.")
+    raise RuntimeError(f"{problem}\nThe responses are kept in {task_dir}: run this again to repeat only the judging.")
 
 
 def main(argv=None):

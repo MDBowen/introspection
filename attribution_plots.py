@@ -11,6 +11,7 @@ Outputs in <run>/attribution/:
     plots/*.png
     examples/<method>_<source>_{top,bottom}.csv   the highest / lowest scoring pairs, full text
     examples/all_scores.csv, examples/correlations.csv
+    summary.txt                                   the main numbers of the whole run, also printed
 <source> is the rejected side of the query pairs: "steered" or "control".
 A high score means that training on the pair pushes the model towards the query behaviour.
 """
@@ -73,7 +74,7 @@ def load_scores(attr_dir: Path) -> tuple:
     if len({len(v) for v in scores.values()}) != 1:
         raise ValueError(f"Different numbers of training pairs: { {k: len(v) for k, v in scores.items()} }")
     info = next(iter(ids.values()))
-    return scores, {"id": info["id"], "queries": info["queries"]}
+    return scores, {"id": info["id"], "queries": info["queries"], "n_queries": info.get("n_queries", {})}
 
 
 def load_examples(attr_dir: Path, data_path: Path, scores: dict) -> pd.DataFrame:
@@ -432,14 +433,18 @@ def plot_strengths(settings, results, used, path):
          f"trials per point. Shaded: 95% intervals, treating trials as independent")
 
 
-def plot_validation(folder: Path, current_id, path):
-    """Query loss after retraining on each method's top, bottom and on random examples (validate_attribution.py)."""
+def load_validation(folder: Path, current_id):
+    """({subset: query loss}, share of the data) saved by validate_attribution.py, or None if outdated."""
     runs = {f.stem: json.loads(f.read_text()) for f in folder.glob("*.json")}
     settings = {json.dumps({k: v for k, v in r["run"].items() if k != "indices"}) for r in runs.values()}
     if len(settings) != 1 or runs[next(iter(runs))]["run"]["id"] != current_id:
         print(f"  The results in {folder} are outdated or from different settings: rerun validate_attribution.py")
-        return
-    loss = {name: r["loss"] for name, r in runs.items()}
+        return None
+    return {name: r["loss"] for name, r in runs.items()}, next(iter(runs.values()))["run"]["fraction"]
+
+
+def plot_validation(loss, fraction, source, path):
+    """Query loss after retraining on each method's top, bottom and on random examples."""
     methods = [m for m in METHODS if f"{m}_top" in loss or f"{m}_bottom" in loss]
     random = [v for name, v in loss.items() if name.startswith("random_")]
     fig, ax = plt.subplots(figsize=(8, 0.55 * (len(methods) + 1) + 1), layout="constrained")
@@ -465,13 +470,13 @@ def plot_validation(folder: Path, current_id, path):
     ax.spines["left"].set_visible(False)
     ax.set_xlabel("Query loss after training (lower = closer to the query behaviour)")
     ax.legend(loc="upper left", bbox_to_anchor=(1, 1))
-    fraction = next(iter(runs.values()))["run"]["fraction"]
     save(fig, "Does training on the top examples work better?", path,
-         f"{SOURCES[folder.name]}. Each dot: the original model retrained on {fraction:.0%} of the data.\n"
+         f"{SOURCES[source]}. Each dot: the original model retrained on {fraction:.0%} of the data.\n"
          f"A good method has its top left of the random band and its bottom right of it")
 
 
-def plot_attribution(attr_dir: Path, data_path: Path, opts, plots: Path, tables: Path) -> None:
+def plot_attribution(attr_dir: Path, data_path: Path, opts, plots: Path, tables: Path) -> tuple:
+    """Returns what summarize needs: ({source: {method: scores}}, info, {source: validation losses})."""
     scores, info = load_scores(attr_dir)
     if info["queries"] == "written":
         SOURCES.update(WRITTEN_SOURCES)
@@ -491,9 +496,11 @@ def plot_attribution(attr_dir: Path, data_path: Path, opts, plots: Path, tables:
         plot_top_bottom(s, examples, method, source, opts.n_show, plots / f"top_bottom_{method}_{source}.png")
     plot_types(groups, examples, n_side, plots / "preference_types.png")
     plot_length(groups, examples, plots / "score_vs_length.png")
+    validation = {}
     for folder in sorted(attr_dir.parent.glob("validation/*/")):
-        if any(folder.glob("*.json")):
-            plot_validation(folder, info["id"], plots / f"validation_{folder.name}.png")
+        if any(folder.glob("*.json")) and (found := load_validation(folder, info["id"])):
+            plot_validation(*found, folder.name, plots / f"validation_{folder.name}.png")
+            validation[folder.name] = found[0]
     comparable = {src: m for src, m in groups.items() if len(m) > 1}
     if comparable:
         plot_correlation(comparable, plots / "method_correlation.png")
@@ -501,6 +508,54 @@ def plot_attribution(attr_dir: Path, data_path: Path, opts, plots: Path, tables:
         plot_overlap(comparable, plots / "top_overlap.png")
     else:
         print("  Only one method: skipping the comparison graphs")
+    return groups, info, validation
+
+
+def summarize(metrics_path: Path, attribution, introspection, sweep) -> str:
+    """The main numbers of a run. Parts that weren't run (None) are left out."""
+    def share(rows, test):
+        return f"{np.mean([test(r) for r in rows]):.1%}" if rows else "n/a"
+
+    lines = []
+    records = [json.loads(x) for x in metrics_path.read_text().splitlines()] if metrics_path.exists() else []
+    loss = [r["loss"] for r in records if "loss" in r]
+    if loss:
+        k = min(10, max(1, len(loss) // 2))
+        lines.append(f"Training loss: {np.mean(loss[:k]):.4f} at the start, {np.mean(loss[-k:]):.4f} at the end "
+                     f"({len(loss)} steps, means of {k})")
+    val = [(r["step"], r["val_loss"]) for r in records if r.get("val_loss") is not None]
+    if val:
+        lines.append("Validation loss: " + ", ".join(f"{v:.4f} (step {s})" for s, v in dict([val[0], val[-1]]).items()))
+    if introspection:
+        settings, results = introspection
+        for name, rows in results.items():
+            injected, control = ([r for r in rows if r["injected"] == x] for x in (True, False))
+            lines.append(f"Introspection {name} training: {share(injected, identified)} detected and named, "
+                         f"{share(injected, detected)} detected, {share(control, detected)} false alarms "
+                         f"(strength {settings['strength']:g})")
+    if sweep:
+        settings, results = sweep
+        for name, rows in results.items():
+            free = {s: [r for r in rows if r["strength"] == s and not r["forced"]] for s in settings["strengths"]}
+            best = max(free, key=lambda s: np.mean([identified(r) for r in free[s]]))
+            lines.append(f"Best strength {name} training: " + (
+                f"{best:g}, with {share(free[best], identified)} detected and named"
+                if any(map(identified, free[best])) else "none, no thought was detected and named at any strength"))
+    if attribution:
+        groups, info, validation = attribution
+        kind = "written answers" if info["queries"] == "written" else "the model's own responses"
+        lines.append(f"Query examples: {kind}" + "".join(f", {n} {s}" for s, n in info["n_queries"].items()))
+        for source, methods in groups.items():
+            for a, b in combinations(methods, 2):
+                rho = stats.spearmanr(methods[a], methods[b]).statistic
+                lines.append(f"Agreement of {METHODS[a]} and {METHODS[b]} ({source}): {rho:.2f} (1 = same ranking, 0 = unrelated)")
+        for source, results in validation.items():
+            random = [v for name, v in results.items() if name.startswith("random_")]
+            for m in METHODS:
+                if random and f"{m}_top" in results and f"{m}_bottom" in results:
+                    lines.append(f"Retraining on {METHODS[m]} examples ({source}): query loss {results[f'{m}_top']:.4f} for the top, "
+                                 f"{results[f'{m}_bottom']:.4f} for the bottom, {np.mean(random):.4f} for random ones")
+    return "\n".join(lines)
 
 
 def main(argv=None):
@@ -526,16 +581,21 @@ def main(argv=None):
     for name in ("method_correlation", "method_scatter", "top_overlap", "introspection_before_after",
                  "identification_by_strength", "validation_steered", "validation_control"):
         (plots / f"{name}.png").unlink(missing_ok=True)
+    (attr_dir / "summary.txt").unlink(missing_ok=True)
     set_style()
+    attribution = None
     if any((attr_dir / "score_ids").glob("*.json")):
-        plot_attribution(attr_dir, run_dir / "data" / "data.json", opts, plots, tables)
+        attribution = plot_attribution(attr_dir, run_dir / "data" / "data.json", opts, plots, tables)
     else:
         print(f"  No scores in {attr_dir}: skipping the attribution graphs. Run prototype.py for them")
     finetune_info = P._full_model_dir(args) / "finetune_info.json"
-    if found := load_before_after(run_dir / "introspection_eval", finetune_info, "introspection_eval.py"):
-        plot_introspection(*found, plots / "introspection_before_after.png")
-    if found := load_before_after(run_dir / "strength_sweep", finetune_info, "strength_sweep.py"):
-        plot_strengths(*found, measurement_strengths(args), plots / "identification_by_strength.png")
+    if introspection := load_before_after(run_dir / "introspection_eval", finetune_info, "introspection_eval.py"):
+        plot_introspection(*introspection, plots / "introspection_before_after.png")
+    if sweep := load_before_after(run_dir / "strength_sweep", finetune_info, "strength_sweep.py"):
+        plot_strengths(*sweep, measurement_strengths(args), plots / "identification_by_strength.png")
+    summary = summarize(run_dir / "adapter" / "metrics.jsonl", attribution, introspection, sweep)
+    (attr_dir / "summary.txt").write_text(summary + "\n")
+    print(f"\nSummary:\n{summary}")
 
 
 if __name__ == "__main__":

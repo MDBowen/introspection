@@ -176,6 +176,7 @@ def save_results(results, ts_args, train_examples, query_datasets, out_dir) -> N
                   for r, i in enumerate(scores[0].argsort(descending=True).tolist(), start=1)]
         (out_dir / f"trackstar_ranked_rej_{source}.json").write_text(json.dumps(
             {"settings": vars(ts_args), "n_query_pairs": len(query_datasets[source]), "results": ranked}, indent=2))
+        P.print_scores("TrackStar", source, scores[0].tolist())
     print(f"  Saved TrackStar scores to {out_dir}")
 
 

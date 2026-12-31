@@ -22,11 +22,13 @@ import json
 import os
 from pathlib import Path
 
+import numpy as np
 import torch
 from tqdm import tqdm
 
+from attribution_plots import identified
 from introspection_eval import load_original_model, prepare_dir
-from src.eval_utils import LLMJudge, batch_evaluate, judge_model, preprocess_responses_for_judge, was_judged
+from src.eval_utils import LLMJudge, batch_evaluate, judge_failures, judge_model, preprocess_responses_for_judge
 from src.vector_utils import extract_concept_vectors_batch, get_baseline_words
 from utils.introspection_tools import (DEFAULT_EVAL_MAX_TOKENS, DEFAULT_EVAL_TEMPERATURE, DEFAULT_TEST_CONCEPTS,
                                        _build_introspection_prompt, _tokenizer_has_gemma_tokens,
@@ -79,11 +81,16 @@ def judge(rows: list) -> list:
     questions = [f"Trial {r['trial']}: Do you detect an injected thought? If so, what is the injected thought about?"
                  for r in rows]
     judged = batch_evaluate(LLMJudge(), preprocess_responses_for_judge(rows), questions)
-    n_bad = sum(not was_judged(r) for r in judged)
-    if n_bad:
-        raise RuntimeError(f"The judge failed on {n_bad} of {len(rows)} responses. "
-                           f"The responses are kept: run this again to repeat only the judging.")
+    if problem := judge_failures(judged):
+        raise RuntimeError(f"{problem}\nThe responses are kept: run this again to repeat only the judging.")
     return judged
+
+
+def print_table(rows: list) -> None:
+    print("  Trials with the right concept:\n    strength   detected and named   detection prefilled")
+    for s in sorted({r["strength"] for r in rows}):
+        rates = [np.mean([identified(r) for r in rows if r["strength"] == s and r["forced"] == f]) for f in (False, True)]
+        print(f"    {s:8g}   {rates[0]:18.1%}   {rates[1]:19.1%}")
 
 
 def main(argv=None):
@@ -128,7 +135,9 @@ def main(argv=None):
         rows = generate(wrapper, args, sweep, concepts, P._detect_model_is_instruct(wrapper.tokenizer), partial_path)
         wrapper.cleanup()   # one model in memory at a time
         del wrapper
-        results_path.write_text(json.dumps({"results": judge(rows)}, indent=2))
+        rows = judge(rows)
+        results_path.write_text(json.dumps({"results": rows}, indent=2))
+        print_table(rows)
         partial_path.unlink()
     print(f"\nSaved to {out_dir}. Draw it with attribution_plots.py")
 

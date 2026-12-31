@@ -31,9 +31,13 @@ import pandas as pd
 from matplotlib.colors import LinearSegmentedColormap
 from scipy import stats
 
+from utils.introspection_tools import measurement_strengths
+
 METHODS = {"probe": "Probe", "ekfac": "EK-FAC", "trackstar": "TrackStar"}
 METHOD_COLORS = {"probe": "#257de0", "ekfac": "#f47230", "trackstar": "#00b894"}
 SOURCES = {"steered": "Query: detected vs missed (both steered)", "control": "Query: detected vs unsteered"}
+WRITTEN_SOURCES = {"steered": "Query: written \"yes\" vs \"no\" (both steered)",   # the model gave too few of its own
+                   "control": "Query: written \"yes\" vs unsteered \"no\""}
 HIGH, MID, LOW = "#257de0", "#dedede", "#ec4647"
 TYPE_COLORS = ["#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
 INK, INK2, GRID, AXIS = "#191919", "#666666", "#e7e7e7", "#c2c2c2"
@@ -42,9 +46,10 @@ DIVERGING = LinearSegmentedColormap.from_list("red_gray_blue", [LOW, "#efefef", 
 
 ### Loading
 
-def load_scores(attr_dir: Path) -> dict:
-    """{(method, source): scores in training order}. All must come from the same query set."""
-    ids = json.loads((attr_dir / "score_ids.json").read_text())
+def load_scores(attr_dir: Path) -> tuple:
+    """({(method, source): scores in training order}, {"id": query set, "queries": "model" or "written"}).
+    All scores must come from the same query set."""
+    ids = {f.stem: json.loads(f.read_text()) for f in (attr_dir / "score_ids").glob("*.json")}
     for method in METHODS:
         if method not in ids:
             print(f"  No {METHODS[method]} scores: leaving it out")
@@ -52,6 +57,8 @@ def load_scores(attr_dir: Path) -> dict:
         raise ValueError("The saved scores come from different fine-tuning runs or query sets, so they can't be "
                          "compared. Rerun the outdated methods:\n"
                          + "\n".join(f"  {m}: {v['id']}" for m, v in ids.items()))
+    if not ids:
+        raise FileNotFoundError(f"No attribution scores in {attr_dir}")
     scores = {}
     for method in (m for m in METHODS if m in ids):
         for source in ids[method]["sources"]:
@@ -65,7 +72,8 @@ def load_scores(attr_dir: Path) -> dict:
                 raise ValueError(f"{METHODS[method]} ({source}) has NaN or infinite scores")
     if len({len(v) for v in scores.values()}) != 1:
         raise ValueError(f"Different numbers of training pairs: { {k: len(v) for k, v in scores.items()} }")
-    return scores
+    info = next(iter(ids.values()))
+    return scores, {"id": info["id"], "queries": info["queries"]}
 
 
 def load_examples(attr_dir: Path, data_path: Path, scores: dict) -> pd.DataFrame:
@@ -396,7 +404,7 @@ def plot_introspection(settings, results, path):
 
 
 def plot_strengths(settings, results, used, path):
-    """Identification against forced identification, by strength. used: the strength of the attribution queries."""
+    """Identification against forced identification, by strength. used: strengths of the attribution queries."""
     fig, axes = plt.subplots(1, 2, figsize=(10, 3.9), sharey=True, layout="constrained")
     x = settings["strengths"]
     for ax, (name, rows) in zip(axes, results.items()):
@@ -408,9 +416,9 @@ def plot_strengths(settings, results, used, path):
             ax.fill_between(x, low, high, color=color, alpha=0.12, linewidth=0)
             ax.plot(x, [k / n for k, n in counts], color=color, linewidth=2, marker="o", markersize=7,
                     markeredgecolor="white", markeredgewidth=1.5, label=label)
-        if x[0] <= used <= x[-1]:
-            ax.axvline(used, color=INK2, linewidth=1.5, linestyle=(0, (6, 4)), zorder=1,
-                       label=f"Strength used for attribution ({used:g})")
+        for i, u in enumerate(u for u in used if x[0] <= u <= x[-1]):
+            ax.axvline(u, color=INK2, linewidth=1.5, linestyle=(0, (6, 4)), zorder=1,
+                       label=None if i else f"Used for attribution ({', '.join(f'{v:g}' for v in used)})")
         ax.set_title(f"{name.capitalize()} training")
         ax.set_xticks(x, [f"{s:g}" for s in x])
         ax.set_xlabel("Steering strength (0 = nothing injected)")
@@ -424,8 +432,49 @@ def plot_strengths(settings, results, used, path):
          f"trials per point. Shaded: 95% intervals, treating trials as independent")
 
 
+def plot_validation(folder: Path, current_id, path):
+    """Query loss after retraining on each method's top, bottom and on random examples (validate_attribution.py)."""
+    runs = {f.stem: json.loads(f.read_text()) for f in folder.glob("*.json")}
+    settings = {json.dumps({k: v for k, v in r["run"].items() if k != "indices"}) for r in runs.values()}
+    if len(settings) != 1 or runs[next(iter(runs))]["run"]["id"] != current_id:
+        print(f"  The results in {folder} are outdated or from different settings: rerun validate_attribution.py")
+        return
+    loss = {name: r["loss"] for name, r in runs.items()}
+    methods = [m for m in METHODS if f"{m}_top" in loss or f"{m}_bottom" in loss]
+    random = [v for name, v in loss.items() if name.startswith("random_")]
+    fig, ax = plt.subplots(figsize=(8, 0.55 * (len(methods) + 1) + 1), layout="constrained")
+    for y, m in enumerate(methods):
+        ends = [loss[f"{m}_{e}"] for e in ("top", "bottom") if f"{m}_{e}" in loss]
+        ax.plot(ends, [y] * len(ends), color=GRID, linewidth=3, zorder=1)
+        for end, color in (("top", HIGH), ("bottom", LOW)):
+            if f"{m}_{end}" in loss:
+                ax.scatter(loss[f"{m}_{end}"], y, s=80, color=color, edgecolor="white", linewidth=1.5, zorder=3,
+                           label=None if ax.get_legend_handles_labels()[1].count(f"{end.capitalize()} examples")
+                           else f"{end.capitalize()} examples")
+    if random:
+        ax.scatter(random, [len(methods)] * len(random), s=80, color="#9c9c9c", edgecolor="white", linewidth=1.5,
+                   zorder=3, label="Random examples")
+        ax.axvspan(min(random), max(random), color="#9c9c9c", alpha=0.15, linewidth=0, zorder=0)
+    for name, label, style in (("original", "Before training", (0, (6, 4))), ("full", "Trained on everything", (0, (1.5, 2)))):
+        if name in loss:
+            ax.axvline(loss[name], color=INK2, linewidth=1.5, linestyle=style, zorder=1, label=label)
+    ax.set_yticks(range(len(methods) + bool(random)), [METHODS[m] for m in methods] + ["Random"] * bool(random))
+    ax.tick_params(axis="y", labelcolor=INK)
+    ax.set_ylim(len(methods) + bool(random) - 0.5, -0.5)
+    ax.grid(axis="x")
+    ax.spines["left"].set_visible(False)
+    ax.set_xlabel("Query loss after training (lower = closer to the query behaviour)")
+    ax.legend(loc="upper left", bbox_to_anchor=(1, 1))
+    fraction = next(iter(runs.values()))["run"]["fraction"]
+    save(fig, "Does training on the top examples work better?", path,
+         f"{SOURCES[folder.name]}. Each dot: the original model retrained on {fraction:.0%} of the data.\n"
+         f"A good method has its top left of the random band and its bottom right of it")
+
+
 def plot_attribution(attr_dir: Path, data_path: Path, opts, plots: Path, tables: Path) -> None:
-    scores = load_scores(attr_dir)
+    scores, info = load_scores(attr_dir)
+    if info["queries"] == "written":
+        SOURCES.update(WRITTEN_SOURCES)
     examples = load_examples(attr_dir, data_path, scores)
     n_side = min(opts.top_n, len(examples) // 2)
     if n_side < 1:
@@ -442,6 +491,9 @@ def plot_attribution(attr_dir: Path, data_path: Path, opts, plots: Path, tables:
         plot_top_bottom(s, examples, method, source, opts.n_show, plots / f"top_bottom_{method}_{source}.png")
     plot_types(groups, examples, n_side, plots / "preference_types.png")
     plot_length(groups, examples, plots / "score_vs_length.png")
+    for folder in sorted(attr_dir.parent.glob("validation/*/")):
+        if any(folder.glob("*.json")):
+            plot_validation(folder, info["id"], plots / f"validation_{folder.name}.png")
     comparable = {src: m for src, m in groups.items() if len(m) > 1}
     if comparable:
         plot_correlation(comparable, plots / "method_correlation.png")
@@ -472,18 +524,18 @@ def main(argv=None):
                     *tables.glob(f"{method}_*_bottom.csv")]:
             old.unlink()
     for name in ("method_correlation", "method_scatter", "top_overlap", "introspection_before_after",
-                 "identification_by_strength"):
+                 "identification_by_strength", "validation_steered", "validation_control"):
         (plots / f"{name}.png").unlink(missing_ok=True)
     set_style()
-    if (attr_dir / "score_ids.json").exists():
+    if any((attr_dir / "score_ids").glob("*.json")):
         plot_attribution(attr_dir, run_dir / "data" / "data.json", opts, plots, tables)
     else:
-        print(f"  No {attr_dir / 'score_ids.json'}: skipping the attribution graphs. Run prototype.py for them")
+        print(f"  No scores in {attr_dir}: skipping the attribution graphs. Run prototype.py for them")
     finetune_info = P._full_model_dir(args) / "finetune_info.json"
     if found := load_before_after(run_dir / "introspection_eval", finetune_info, "introspection_eval.py"):
         plot_introspection(*found, plots / "introspection_before_after.png")
     if found := load_before_after(run_dir / "strength_sweep", finetune_info, "strength_sweep.py"):
-        plot_strengths(*found, args.strength, plots / "identification_by_strength.png")
+        plot_strengths(*found, measurement_strengths(args), plots / "identification_by_strength.png")
 
 
 if __name__ == "__main__":

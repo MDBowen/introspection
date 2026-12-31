@@ -2,18 +2,17 @@ import torch
 import torch.nn.functional as F
 
 def _compute_dpo_logprobs(model, input_ids, labels, attention_mask):
-    """Compute sum of log-probs for completion tokens (where labels != -100)."""
-    outputs = model(input_ids=input_ids, attention_mask=attention_mask)
-    logits = outputs.logits.float()
+    """Sum of log-probs of the completion tokens (where labels != -100), per row.
 
-    shift_logits = logits[:, :-1, :]
-    shift_labels = labels[:, 1:]
-
-    log_probs = torch.nn.functional.log_softmax(shift_logits, dim=-1)
-    token_log_probs = log_probs.gather(2, shift_labels.clamp(min=0).unsqueeze(2)).squeeze(2)
-
-    mask = (shift_labels != -100).float()
-    return (token_log_probs * mask).sum(dim=1)
+    Only the completion's logits are converted to float32: with a 100k vocabulary, a
+    float32 copy for every token takes several GB per batch.
+    """
+    logits = model(input_ids=input_ids, attention_mask=attention_mask).logits[:, :-1]
+    targets = labels[:, 1:]
+    keep = targets != -100
+    token_log_probs = -F.cross_entropy(logits[keep].float(), targets[keep], reduction="none")
+    rows = keep.nonzero()[:, 0]
+    return token_log_probs.new_zeros(len(labels)).index_add(0, rows, token_log_probs)
 
 def _dpo_loss(model, args, pi_chosen, pi_rejected, ref_chosen = None, ref_rejected = None, batch_indicies = None):
 

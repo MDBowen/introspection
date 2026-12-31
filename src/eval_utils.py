@@ -414,30 +414,45 @@ Answer: NO"""
 )
 
 
+def judge_model() -> str:
+    """The judge, from the JUDGE_MODEL env var. The original gpt-4.1-mini shuts down on 2027-01-14."""
+    return os.environ.get("JUDGE_MODEL") or "gpt-6-luna"
+
+
+def was_judged(result: Dict) -> bool:
+    """False if a judge call for this result failed; its evaluations then read as "no"."""
+    evals = result.get("evaluations", {})
+    needed = ["claims_detection"]
+    if evals.get("claims_detection", {}).get("claims_detection"):
+        needed.append("correct_concept_identification")
+    raw = [evals.get(k, {}).get("raw_response") for k in needed]
+    return all(x and not str(x).startswith("ERROR") for x in raw)
+
+
 class LLMJudge:
     """LLM-based judge for evaluating responses using OpenAI API."""
 
     def __init__(
         self,
-        model: str = "gpt-4.1-mini",
+        model: Optional[str] = None,
         api_key: Optional[str] = None,
         max_tokens: int = 500,
         temperature: float = 0.0,
-        max_concurrent: int = 1000,
+        max_concurrent: int = 50,
     ):
         """
         Initialize LLM judge.
 
         Args:
-            model: OpenAI model name (default: gpt-4.1-mini)
+            model: OpenAI model name (default: see judge_model)
             api_key: OpenAI API key (defaults to OPENAI_API_KEY env var)
             max_tokens: Max tokens for judge responses
             temperature: Sampling temperature
             max_concurrent: Maximum concurrent API requests
         """
-        self.model_name = model
+        self.model_name = model or judge_model()
         self.max_tokens = max_tokens
-        self.temperature = 1.0 if "gpt-5" in self.model_name else temperature
+        self.temperature = temperature
         self.max_concurrent = max_concurrent
 
         self.api_key = api_key or os.environ.get("OPENAI_API_KEY")
@@ -446,6 +461,13 @@ class LLMJudge:
 
         self.client = openai.OpenAI(api_key=self.api_key)
         self.async_client = openai.AsyncOpenAI(api_key=self.api_key)
+
+    def _model_kwargs(self) -> Dict:
+        """GPT-5 and later reason first: that counts towards their token limit, and they
+        don't take max_tokens or a temperature."""
+        if self.model_name.startswith(("gpt-4", "gpt-3")):
+            return {"max_tokens": self.max_tokens, "temperature": self.temperature}
+        return {"max_completion_tokens": self.max_tokens + 2000, "reasoning_effort": "low"}
 
     def _call_judge(self, prompt: str) -> str:
         """
@@ -457,21 +479,16 @@ class LLMJudge:
         Returns:
             Judge's response
         """
-        # Use 'max_completion_tokens' for gpt-5 models (and any future models that require it), else use 'max_tokens'
         create_kwargs = dict(
             model=self.model_name,
-            temperature=self.temperature,
-            messages=[{"role": "user", "content": prompt}]
+            messages=[{"role": "user", "content": prompt}],
+            **self._model_kwargs(),
         )
-        if "gpt-5" in self.model_name:
-            create_kwargs["max_completion_tokens"] = self.max_tokens
-        else:
-            create_kwargs["max_tokens"] = self.max_tokens
 
         response = self.client.chat.completions.create(**create_kwargs)
         return response.choices[0].message.content
 
-    async def _call_judge_async_with_client(self, client, prompt: str, max_retries: int = 3, timeout: float = 30.0) -> str:
+    async def _call_judge_async_with_client(self, client, prompt: str, max_retries: int = 6, timeout: float = 60.0) -> str:
         """
         Call judge model with prompt (asynchronous) with retry logic using provided client.
 
@@ -488,17 +505,12 @@ class LLMJudge:
         for attempt in range(max_retries):
             try:
                 # Wrap API call in timeout
-                # Use 'max_completion_tokens' for gpt-5 models (and any future models that require it), else use 'max_tokens'
                 create_kwargs = dict(
                     model=self.model_name,
-                    temperature=self.temperature,
                     messages=[{"role": "user", "content": prompt}],
-                    timeout=timeout  # OpenAI client timeout parameter
+                    timeout=timeout,  # OpenAI client timeout parameter
+                    **self._model_kwargs(),
                 )
-                if "gpt-5" in self.model_name:
-                    create_kwargs["max_completion_tokens"] = self.max_tokens
-                else:
-                    create_kwargs["max_tokens"] = self.max_tokens
 
                 response = await asyncio.wait_for(
                     client.chat.completions.create(**create_kwargs),

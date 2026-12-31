@@ -44,7 +44,6 @@ class AttributionTask(Task):
         super().__init__()
         self.beta = getattr(args, 'dpo_beta', 0.1)
         self.layer_idx = args.injection_layer   # steering is applied where it was injected
-        self.strength = args.strength
         self.model_wrapper = model_wrapper
         # Computed before prepare_model wraps the modules; the names stay the same.
         self._tracked_modules = _tracked_module_names(
@@ -52,13 +51,14 @@ class AttributionTask(Task):
 
     @contextmanager
     def _steering_hooks(self, batch):
-        """Add strength * batch["steering_vecs"][b] to the layer output at t >= start_pos[b].
+        """Add steering_strengths[b] * steering_vecs[b] to the layer output at t >= start_pos[b].
 
         Teacher forcing sees the whole sequence in one pass, so no KV-cache token
         counter is needed. A zero vector leaves its row unsteered.
         """
         vecs = batch["steering_vecs"]               # [R, H]
         start = batch["steering_start_pos"]         # [R]
+        strengths = batch["steering_strengths"]     # [R]
 
         def hook(module, input, output):
             hidden = output[0] if isinstance(output, tuple) else output
@@ -68,7 +68,7 @@ class AttributionTask(Task):
                                  f"layer hidden dimension ({hidden_dim}) at layer {self.layer_idx}.")
             positions = torch.arange(seq_len, device=hidden.device)
             mask = (positions.unsqueeze(0) >= start.to(hidden.device).unsqueeze(1)).unsqueeze(-1)  # [R, T, 1]
-            delta = self.strength * vecs.to(device=hidden.device, dtype=hidden.dtype).unsqueeze(1)  # [R, 1, H]
+            delta = (strengths.unsqueeze(1) * vecs).to(device=hidden.device, dtype=hidden.dtype).unsqueeze(1)  # [R, 1, H]
             steered = hidden + mask.to(hidden.dtype) * delta
             return (steered,) + tuple(output[1:]) if isinstance(output, tuple) else steered
 

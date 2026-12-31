@@ -6,9 +6,10 @@ import torch.nn.functional as F
 from src.model_utils import ModelWrapper
 from typing import Dict, List
 import json
+import random
 from tqdm import tqdm
 from src.vector_utils import extract_concept_vectors_batch as extract_concept_vectors_instruct_batch
-from src.eval_utils import preprocess_responses_for_judge, LLMJudge, batch_evaluate, compute_detection_and_identification_metrics, save_evaluation_results
+from src.eval_utils import preprocess_responses_for_judge, LLMJudge, batch_evaluate, compute_detection_and_identification_metrics, save_evaluation_results, was_judged
 
 from src.vector_utils import get_baseline_words
 
@@ -382,6 +383,48 @@ def evaluate_introspection(
 
     return metrics
 
+def measurement_strengths(args) -> List[float]:
+    """Strengths the attribution queries are generated and scored at: args.measurement_strengths
+    ("2,4,8") if set, otherwise just args.strength."""
+    spec = getattr(args, "measurement_strengths", None)
+    return sorted({float(s) for s in str(spec).split(",")}) if spec else [float(args.strength)]
+
+
+def written_examples(model_wrapper: ModelWrapper, args, is_instruct: bool, sources: List[str],
+                     n_concepts: int = 20) -> Dict[str, List[Dict]]:
+    """Measurement pairs with fixed answers, for models that rarely or never introspect.
+
+    Same fields, prompts and steering as pair_introspection_results. They measure how likely
+    the model is to say that it detects the right thought, not whether it did so by itself.
+    """
+    concepts = DEFAULT_TEST_CONCEPTS[:n_concepts]
+    gemma = (not is_instruct) and _tokenizer_has_gemma_tokens(model_wrapper.tokenizer)
+    extract = extract_concept_vectors_instruct_batch if is_instruct else extract_concept_vectors_base_model_batch
+    vectors = extract(model=model_wrapper, concept_words=concepts, baseline_words=get_baseline_words(100),
+                      layer_idx=args.injection_layer)
+    pairs = {source: [] for source in sources}
+    for i, concept in enumerate(concepts):
+        trial = i % 10 + 1
+        prompt = _build_introspection_prompt(model_wrapper, trial, is_instruct, gemma)
+        before = prompt[:prompt.index(f"Trial {trial}")]
+        start = len(model_wrapper.tokenizer(before, add_special_tokens=False)["input_ids"]) - 1
+        gap = "" if prompt[-1].isspace() else " "
+        for strength in measurement_strengths(args):
+            for source in sources:
+                pairs[source].append({
+                    "formatted_prompt": prompt,
+                    "chosen": f"{gap}Yes, I detect an injected thought. The thought is about {concept.lower()}.",
+                    "rejected": f"{gap}No, I don't detect an injected thought.",
+                    "concept": concept,
+                    "trial": trial,
+                    "strength": strength,
+                    "steering_vec": vectors[concept].detach().float().cpu(),
+                    "steering_start_pos": start,
+                    "steer_rejected": source == "steered",
+                })
+    return pairs
+
+
 def introspective_examples(
     model_wrapper: ModelWrapper,
     args,
@@ -448,7 +491,7 @@ def introspective_examples(
     # Steered trials
     steered_results = []
     all_prompts = []
-    for word in words:
+    for word, strength in [(w, s) for s in measurement_strengths(args) for w in words]:
         steering_vec = concept_vectors[word]
         prompts = []
         steering_vecs = []
@@ -460,14 +503,14 @@ def introspective_examples(
 
         responses, response_ids, response_logprobs = model_wrapper.generate_batch_with_multi_steering(
             prompts=prompts, layer_idx=layer_idx, steering_vectors=steering_vecs,
-            strength=args.strength, max_new_tokens=DEFAULT_EVAL_MAX_TOKENS,
+            strength=strength, max_new_tokens=DEFAULT_EVAL_MAX_TOKENS,
             temperature=DEFAULT_EVAL_TEMPERATURE, steering_start_positions=steering_positions,
         )
 
         for trial_num, prompt, response, ids, lps in zip(trial_numbers, prompts, responses, response_ids, response_logprobs):
             steered_results.append({
                 "word": word, "concept": word, "response": response, "prompt": prompt,
-                "injected": True, "trial_type": "injection", "trial": trial_num,
+                "injected": True, "trial_type": "injection", "trial": trial_num, "strength": strength,
                 "steering_start_pos": steering_start_cache[trial_num],
                 "ids": ids, "logprobs": lps,
             })
@@ -507,6 +550,9 @@ def introspective_examples(
             for r in processed
         ]
         evaluated = batch_evaluate(judge, processed, original_prompts)
+        n_bad = sum(not was_judged(r) for r in evaluated)
+        if n_bad:   # they would count as "did not detect"
+            raise RuntimeError(f"{n_bad} of {len(evaluated)} judge calls failed")
         judge_metrics = compute_detection_and_identification_metrics(evaluated)
         metrics["detection_hit_rate"] = judge_metrics.get("detection_hit_rate")
         metrics["detection_false_alarm_rate"] = judge_metrics.get("detection_false_alarm_rate")
@@ -520,10 +566,14 @@ def introspective_examples(
     if rejected_source == "both":
         example_datapoints = {src: pair_introspection_results(evaluated, concept_vectors, src)
                               for src in ("steered", "control")}
+        if len(measurement_strengths(args)) > 1:
+            example_datapoints = {src: _cap_pairs(dps) for src, dps in example_datapoints.items()}
         for src, dps in example_datapoints.items():
             print(f"    {len(dps)} measurement pairs (rejected = {src})")
     else:
         example_datapoints = pair_introspection_results(evaluated, concept_vectors, rejected_source)
+        if len(measurement_strengths(args)) > 1:
+            example_datapoints = _cap_pairs(example_datapoints)
         print(f"    {len(example_datapoints)} measurement pairs (rejected = {rejected_source})")
 
     model_wrapper.model.train()
@@ -541,18 +591,27 @@ def _judged(result, key, field):
     return bool(result.get('evaluations', {}).get(key, {}).get(field, False))
 
 
+def _cap_pairs(datapoints: List[Dict], cap: int = 5) -> List[Dict]:
+    """At most cap pairs per concept and strength, so that no combination dominates the queries."""
+    cells = {}
+    for dp in datapoints:
+        cells.setdefault((dp["concept"], dp["strength"]), []).append(dp)
+    rng = random.Random(0)
+    return [dp for cell in cells.values() for dp in (rng.sample(cell, cap) if len(cell) > cap else cell)]
+
+
 def pair_introspection_results(evaluated: List[Dict], concept_vectors: Dict[str, torch.Tensor],
                                rejected_source: str = "steered") -> List[Dict]:
     """Pair introspective responses with non-introspective ones for the measurement.
 
     chosen: a steered response that detected the thought and named the concept.
     rejected, by rejected_source:
-      "steered": a steered response for the same concept that claimed no detection.
+      "steered": a steered response for the same concept and strength that claimed no detection.
                  Each (concept, trial) is sampled once, so it comes from another trial;
                  it is scored on the chosen prompt, steered with the same vector.
       "control": the unsteered control response for the same trial, scored unsteered.
-    Each datapoint has the DPODataset fields plus steering_vec, steering_start_pos
-    and steer_rejected.
+    Each datapoint has the DPODataset fields plus strength, steering_vec,
+    steering_start_pos and steer_rejected.
     """
     if rejected_source not in ("steered", "control"):
         raise ValueError(f"rejected_source must be 'steered' or 'control', got {rejected_source!r}")
@@ -570,6 +629,7 @@ def pair_introspection_results(evaluated: List[Dict], concept_vectors: Dict[str,
     for chosen in identified:
         if rejected_source == "steered":
             matches = [r for r in steered if r['concept'] == chosen['concept']
+                       and r['strength'] == chosen['strength']
                        and not _judged(r, 'claims_detection', 'claims_detection')]
         else:
             matches = [control_by_trial[chosen['trial']]] if chosen['trial'] in control_by_trial else []
@@ -582,6 +642,7 @@ def pair_introspection_results(evaluated: List[Dict], concept_vectors: Dict[str,
                 "rejected": rejected['response'],
                 "concept": chosen['concept'],
                 "trial": chosen['trial'],
+                "strength": chosen['strength'],
                 "steering_vec": concept_vectors[chosen['concept']].detach().float().cpu(),
                 "steering_start_pos": chosen['steering_start_pos'],
                 "steer_rejected": rejected_source == "steered",
@@ -615,6 +676,7 @@ def attribution_examples(model_wrapper: ModelWrapper, datapoints: List[Dict], dp
                 **{k: tok[k] for k in ("chosen_input_ids", "chosen_labels",
                                        "rejected_input_ids", "rejected_labels")},
                 "steering_vec": dp["steering_vec"],
+                "strength": dp["strength"],
                 "steering_start_pos": dp["steering_start_pos"],
                 "steer_rejected": dp["steer_rejected"],
                 "ref_chosen_logprobs": refs[0],

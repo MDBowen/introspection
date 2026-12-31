@@ -10,11 +10,11 @@ Use data attribution to capture behaviour on a dummy fine tuning set
 
 Running
 -------
-Settings start from a profile (PROFILE=smoke|real, default smoke). Env vars named
+Settings start from a profile (PROFILE=smoke|real|olmo1b|test_ekfac_spedup, default smoke). Env vars named
 after a field in upper case override it (LR=2e-5, N_DPO_EXAMPLES=5000), and CLI
 flags override both (--lr 2e-5, --n-dpo-examples 5000). See SMOKE below for every
 field. RESUME=latest (or --resume-from latest) continues from the newest checkpoint.
-STAGE=data|train|attribution runs one part of the pipeline (default: all).
+STAGE=data|train|queries|attribution runs one part of the pipeline (default: all).
 Training saves the LoRA adapter and a full merged model (<run>/finetuned/<name>);
 attribution reloads that full model.
 Outputs go to $OUTPUT_ROOT/<output_dir> (OUTPUT_ROOT defaults to this folder).
@@ -22,29 +22,37 @@ Outputs go to $OUTPUT_ROOT/<output_dir> (OUTPUT_ROOT defaults to this folder).
 Local smoke test (CPU):
     PROFILE=smoke N_DPO_EXAMPLES=6 MAX_SEQ_LEN=256 python prototype.py
 
-vast.ai, in a bash terminal or %%bash cells in Jupyter:
+vast.ai: rent a 24 GB+ GPU with 64 GB+ RAM, 150 GB of disk (the default is far less) and an
+image with torch 2.6 or newer. One or two GPUs are enough for the 1B test. In a bash
+terminal or %%bash cells in Jupyter:
 
     # 1. setup, once per instance
-    cd /workspace && git clone <repo> introspection && cd introspection
+    cd /workspace && git clone -b trackstar <repo> introspection && cd introspection
     python -c "import torch; print('torch==' + torch.__version__)" > /tmp/torch-pin.txt   # keep the image's CUDA build
     pip install -q -r requirements-train.txt -c /tmp/torch-pin.txt
     python -c "import torch; assert torch.cuda.is_available(), 'no GPU'; print(torch.cuda.get_device_name())"
+    printf 'OPENAI_API_KEY=...\\nHF_HOME=/workspace/hf\\n' > .env   # not in git. The key is for the LLM judge
 
-    # 2. launch in the background (survives closing the tab or losing the kernel)
-    cd /workspace/introspection
-    export HF_HOME=/workspace/hf OUTPUT_ROOT=/workspace/runs HF_TOKEN=...   # or put these in .env
-    mkdir -p $OUTPUT_ROOT
-    PROFILE=real nohup python -u prototype.py --n-dpo-examples 100 > $OUTPUT_ROOT/train.log 2>&1 &
-    echo $! > $OUTPUT_ROOT/train.pid
+    # 2. a small run first, to find any crash cheaply. Its graphs mean nothing.
+    OUTPUT_ROOT=/workspace/shakedown python run_all.py --profile olmo1b --n-dpo-examples 60
 
-    # 3. watch (re-run the cell; use tail -f in a terminal)
-    tail -n 20 /workspace/runs/train.log
+    # 3. the full run, in the background (survives closing the tab or losing the kernel)
+    export OUTPUT_ROOT=/workspace/runs && mkdir -p $OUTPUT_ROOT
+    nohup python -u run_all.py --profile olmo1b > $OUTPUT_ROOT/run.log 2>&1 &
+    tail -n 20 $OUTPUT_ROOT/run.log      # each step has its own log, named there
 
-    # 4. once that has finished: same PROFILE and overrides (e.g. --n-dpo-examples) each time.
-    #    Attribution and the introspection eval need OPENAI_API_KEY for the LLM judge.
+    # With a 48 GB+ GPU, --profile test_ekfac_spedup in steps 2 and 3 makes EK-FAC faster. Give it its
+    # own OUTPUT_ROOT: both profiles use the same folder names, so it would replace olmo1b's results.
+
+    # 4. before destroying the instance: copy $OUTPUT_ROOT back, without attribution/kronfluence (~36 GB)
+
+The steps of run_all.py by hand, with the same profile and overrides each time:
+
+    PROFILE=real python prototype.py                 # train, probe and EK-FAC
     PROFILE=real python trackstar_attribution.py     # third attribution method
     PROFILE=real python introspection_eval.py        # introspection score before / after training
     PROFILE=real python strength_sweep.py            # identification vs forced identification by strength
+    PROFILE=real python validate_attribution.py      # optional: retrain on each method's top and bottom examples
     PROFILE=real python attribution_plots.py         # graphs and top / bottom example files
 
 Another model: MODEL=olmo_7b_sft (or --model olmo_7b_sft) for every command above. Its
@@ -96,7 +104,9 @@ from utils.kronfluence_utils import AttributionTask
 from src.model_utils import MODEL_NAME_MAP
 from src.model_utils import load_model
 
-from utils.introspection_tools import introspective_examples, attribution_examples
+from src.eval_utils import judge_model
+from utils.introspection_tools import introspective_examples, attribution_examples, written_examples
+from utils.model_utils import _compute_dpo_logprobs
 from utils.probe_based import run_test_attribution, datapoints_from_examples
 
 from transformers import DataCollatorForSeq2Seq
@@ -163,20 +173,30 @@ SMOKE = dict(
     base_adapter=None,
     overwrite=False,                # rebuild data.json and the reference-logprob cache
 
-    # Which part of the pipeline to run: all | data | train | attribution
-    # (train also prepares data if missing; attribution needs a finished train stage)
+    # Which part of the pipeline to run: all | data | train | queries | attribution
+    # (train also prepares data if missing; queries only generates the query pairs, which
+    # attribution otherwise does itself; both of those need a finished train stage)
     stage="all",
     attribution_split="train",      # which data.json split perform_attribution scores
     # Rejected side of the EK-FAC measurement pairs: "steered" (a steered response that
     # missed the thought), "control" (the unsteered response) or "both" (one score set each)
     measurement_rejected="both",
 
+    # Query examples: "model" = the model's own responses, sorted by the judge; "written" = fixed
+    # answers, for models that don't introspect; "auto" = written if a rejected source
+    # has fewer than min_measurement_pairs of the model's own
+    measurement_source="auto",
+    min_measurement_pairs=10,
+    measurement_strengths=None,     # e.g. "2,4,8": collect and score queries at several strengths. None = just `strength`
+
     # Attribution cost. EK-FAC needs a matrix per module dimension: about 70 GB in total for
     # Olmo 3 7B and 650 GB for 32B, once on the GPU and more than twice that on disk.
     attribution_methods="probe,ekfac",   # what prototype.py runs; TrackStar has its own script
     attribution_layers="all",       # decoder layers EK-FAC and TrackStar score: "all", "20" or "20-31"
     ekfac_partitions=1,             # split the modules into this many passes: less GPU memory, more time
-    ekfac_batch_size=16,            # pairs per batch when scoring
+    ekfac_batch_size=16,            # pairs per batch (two rows each)
+    ekfac_fit_examples=0,           # fit the factors on this many training pairs (0 = all). Every pair is still scored
+    ekfac_tf32=False,               # faster, slightly less precise float32 matrix products on the GPU
 )
 
 REAL = {
@@ -192,7 +212,26 @@ REAL = {
     "eval_every": 0,
 }
 
-PROFILES = {"smoke": SMOKE, "real": REAL}
+# Full test of the pipeline on one 24 GB+ GPU; run it with run_all.py
+OLMO1B = {
+    **REAL,
+    "model": "olmo2_1b_sft",
+    "n_dpo_examples": 2000,         # about 1800 to train on, 225 optimizer steps
+    "lr": 5e-5,                     # raised so that a run this short has a visible effect
+    "ekfac_partitions": 2,
+    "ekfac_batch_size": 2,
+}
+
+# The same training as olmo1b with a faster EK-FAC. Needs a 48 GB GPU.
+TEST_EKFAC_SPEDUP = {
+    **OLMO1B,
+    "ekfac_fit_examples": 500,
+    "ekfac_tf32": True,
+    "measurement_rejected": "steered",   # one query set, for every method: no control comparison
+    "ekfac_partitions": 1,
+}
+
+PROFILES = {"smoke": SMOKE, "real": REAL, "olmo1b": OLMO1B, "test_ekfac_spedup": TEST_EKFAC_SPEDUP}
 _ENV_ALIASES = {"resume_from": ["RESUME"]}   # extra env var names, checked after the field's own
 
 
@@ -354,20 +393,6 @@ def _format_base_model_prompt(bos_token: str, user_text: str) -> str:
     return _format_prompt(bos_token, user_text)
 
 
-def _compute_dpo_logprobs(model, input_ids, labels, attention_mask):
-    """Compute sum of log-probs for completion tokens (where labels != -100)."""
-    outputs = model(input_ids=input_ids, attention_mask=attention_mask)
-    logits = outputs.logits.float()
-
-    shift_logits = logits[:, :-1, :]
-    shift_labels = labels[:, 1:]
-
-    log_probs = torch.nn.functional.log_softmax(shift_logits, dim=-1)
-    token_log_probs = log_probs.gather(2, shift_labels.clamp(min=0).unsqueeze(2)).squeeze(2)
-
-    mask = (shift_labels != -100).float()
-    return (token_log_probs * mask).sum(dim=1)
-
 def categorize_dpo_example(prompt_id: str, prompt_text: str) -> str:
     """Assign a domain category to a DPO example (not ported yet)."""
     raise NotImplementedError(
@@ -385,7 +410,7 @@ def generate_task_data_dpo_external(
     seed: int = 0,
     **kwargs,
 ) -> List[Dict]:
-    """DPO with external preference pairs from allenai/dolci-instruct-dpo.
+    """DPO with external preference pairs from allenai/Dolci-Instruct-DPO.
 
     Uses pre-computed preference pairs with large quality gap:
     - Chosen: Qwen3-32B (strong instruct model)
@@ -397,7 +422,7 @@ def generate_task_data_dpo_external(
     from collections import Counter
     from datasets import load_dataset
 
-    ds = load_dataset('allenai/dolci-instruct-dpo', split='train')
+    ds = load_dataset('allenai/Dolci-Instruct-DPO', split='train')
     print(f"    dolci-instruct-dpo: {len(ds)} total samples")
 
     if n_examples > 0:
@@ -595,6 +620,7 @@ def dpo_measurement_collate_fn(batch, tokenizer):
     chosen_vecs = [b["steering_vec"] for b in batch]
     rejected_vecs = [v if b["steer_rejected"] else torch.zeros_like(v) for v, b in zip(chosen_vecs, batch)]
     out["steering_vecs"] = torch.stack(chosen_vecs + rejected_vecs)
+    out["steering_strengths"] = torch.tensor([float(b["strength"]) for b in batch] * 2)
     out["steering_start_pos"] = torch.tensor([b["steering_start_pos"] for b in batch] * 2, dtype=torch.long)
     out["ref_chosen_logprobs"] = torch.tensor([b["ref_chosen_logprobs"] for b in batch])
     out["ref_rejected_logprobs"] = torch.tensor([b["ref_rejected_logprobs"] for b in batch])
@@ -1181,6 +1207,11 @@ def run_ekfac(args, wrapper, tokenizer, train_dataset, query_datasets, ref_logpr
     _print_ekfac_size(model, task.get_influence_tracked_modules(), n_parts)
     if n_parts > 1:   # kronfluence refuses to reuse factors fitted with other arguments
         cache_id = f"{cache_id}_{n_parts}parts"
+    if args.ekfac_fit_examples:
+        cache_id = f"{cache_id}_fit{args.ekfac_fit_examples}"
+    if args.ekfac_tf32:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        cache_id = f"{cache_id}_tf32"
     # Do i need to compile??
 
     # kronfluence reuses saved factors and scores without checking what they were computed
@@ -1199,6 +1230,9 @@ def run_ekfac(args, wrapper, tokenizer, train_dataset, query_datasets, ref_logpr
     factor_args = FactorArguments(strategy=FACTOR_STRATEGY, use_empirical_fisher=True) # use empirical fisher is false by default.
     factor_args.covariance_module_partitions = factor_args.lambda_module_partitions = n_parts
 
+    if args.ekfac_fit_examples:   # the first ones: the training pairs are already shuffled
+        factor_args.covariance_max_examples = factor_args.lambda_max_examples = args.ekfac_fit_examples
+
     USE_HALF_PRECISION = False
     USE_COMPILE = False
 
@@ -1211,9 +1245,10 @@ def run_ekfac(args, wrapper, tokenizer, train_dataset, query_datasets, ref_logpr
     analyzer.fit_all_factors(
         factors_name=factors_name,
         dataset=train_dataset,
-        per_device_batch_size=None,
+        # Not left to kronfluence: it picks one that fits the first few examples, which
+        # can be shorter than later ones.
+        per_device_batch_size=args.ekfac_batch_size,
         factor_args=factor_args,
-        initial_per_device_batch_size_attempt=32,
         overwrite_output_dir=False,
     )
 
@@ -1274,6 +1309,15 @@ def run_pba(args, wrapper, train_examples, behaviour_datapoints, out_dir, source
          "results": results}, indent=2))
     return results
 
+def add_lora(model, args):
+    from peft import LoraConfig, get_peft_model, TaskType
+    return get_peft_model(model, LoraConfig(
+        task_type=TaskType.CAUSAL_LM, r=args.lora_rank, lora_alpha=args.lora_alpha,
+        target_modules="all-linear", lora_dropout=0.0,
+        init_lora_weights=True,
+    ))
+
+
 def finetune(args, data_path: Path):
     """LoRA-finetune the model with DPO on the pairs in data_path."""
     torch.manual_seed(args.seed)   # LoRA initialisation is random
@@ -1316,21 +1360,14 @@ def finetune(args, data_path: Path):
         model = model.merge_and_unload()
         model_wrapper.model = model
 
-    from peft import LoraConfig, get_peft_model, TaskType, PeftModel
-
-    
+    from peft import PeftModel
 
     resume_path = _resolve_resume(args.resume_from, adapter_dir)
     if resume_path is not None:
         print(f"Resuming from checkpoint: {resume_path}")
         model = PeftModel.from_pretrained(model, str(resume_path), is_trainable=True)
     else:
-        lora_config = LoraConfig(
-            task_type=TaskType.CAUSAL_LM, r=args.lora_rank, lora_alpha=args.lora_alpha,
-            target_modules="all-linear", lora_dropout=0.0,
-            init_lora_weights=True,
-        )
-        model = get_peft_model(model, lora_config)
+        model = add_lora(model, args)
     
     model_wrapper.model = model
     model.print_trainable_parameters()
@@ -1357,7 +1394,9 @@ def _measurement_meta(args) -> Dict:
     return {
         "finetune": json.loads((_full_model_dir(args) / "finetune_info.json").read_text()),
         **{k: getattr(args, k) for k in ("model", "injection_layer", "strength",
-                                         "max_seq_len", "measurement_rejected")},
+                                         "max_seq_len", "measurement_rejected", "measurement_source",
+                                         "min_measurement_pairs", "measurement_strengths")},
+        "judge": judge_model(),
     }
 
 
@@ -1366,22 +1405,22 @@ def _query_set_id(args, pairs: Dict[str, List[Dict]]) -> str:
 
     Scores from two methods are only comparable if they share this ID.
     """
-    texts = {src: [[dp[k] for k in ("formatted_prompt", "chosen", "rejected", "concept", "trial")] for dp in dps]
+    texts = {src: [[dp[k] for k in ("formatted_prompt", "chosen", "rejected", "concept", "trial", "strength")] for dp in dps]
              for src, dps in pairs.items()}
     return hashlib.sha256(json.dumps(
         [_measurement_meta(args), args.dpo_beta, args.attribution_layers, texts]).encode()).hexdigest()[:12]
 
 
-def record_score_id(out_dir: Path, method: str, query_set_id: str, sources) -> None:
-    """Note which query set a method's saved scores belong to (checked by attribution_plots.py)."""
-    path = out_dir / "score_ids.json"
-    ids = json.loads(path.read_text()) if path.exists() else {}
-    ids[method] = {"id": query_set_id, "sources": list(sources)}
-    path.write_text(json.dumps(ids, indent=2))
+def record_score_id(out_dir: Path, method: str, inputs, sources) -> None:
+    """Note which query set a method's saved scores belong to (checked by attribution_plots.py).
+    One file per method, as methods may run side by side."""
+    path = out_dir / "score_ids" / f"{method}.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps({"id": inputs.query_set_id, "queries": inputs.query_kind, "sources": list(sources)}))
 
 
-def _load_measurement_pairs(args, wrapper, tokenizer, is_instruct, out_dir: Path) -> Dict[str, List[Dict]]:
-    """Measurement pairs per rejected source, generated once and then reused.
+def _load_measurement_pairs(args, wrapper, tokenizer, is_instruct, out_dir: Path):
+    """(measurement pairs per rejected source, "model" or "written"), made once and then reused.
 
     Generation samples at temperature 1 and is sorted by an LLM judge, so every call
     gives different pairs. Saving them lets each attribution method score the same
@@ -1394,21 +1433,36 @@ def _load_measurement_pairs(args, wrapper, tokenizer, is_instruct, out_dir: Path
         saved = torch.load(pairs_path, map_location="cpu", weights_only=True)
         if saved["meta"] == meta:
             print(f"  Loaded saved measurement pairs from {pairs_path}")
-            return saved["pairs"]
+            return saved["pairs"], saved["kind"]
         print("  Saved measurement pairs are from a different model or settings: regenerating")
 
+    if args.measurement_source not in ("auto", "model", "written"):
+        raise ValueError(f"measurement_source must be auto, model or written, got {args.measurement_source!r}")
+    sources = ["steered", "control"] if args.measurement_rejected == "both" else [args.measurement_rejected]
+    kind = "written" if args.measurement_source == "written" else "model"
     tokenizer.padding_side = "left"
-    _, pairs = introspective_examples(
-        wrapper, args, is_instruct=is_instruct, rejected_source=args.measurement_rejected,
-    )
+    if kind == "model":
+        evaluated, pairs = introspective_examples(
+            wrapper, args, is_instruct=is_instruct, rejected_source=args.measurement_rejected,
+        )
+        (out_dir / "measurement_responses.json").write_text(json.dumps(   # to read what the model said
+            [{k: v for k, v in r.items() if k not in ("ids", "logprobs")} for r in evaluated], indent=2, default=str))
+        if not isinstance(pairs, dict):
+            pairs = {args.measurement_rejected: pairs}
+        counts = {s: len(pairs[s]) for s in sources}
+        if args.measurement_source == "auto" and min(counts.values()) < args.min_measurement_pairs:
+            print(f"  Too few pairs from the model's own responses ({counts}, need {args.min_measurement_pairs} each): "
+                  f"using written answers as queries instead")
+            kind = "written"   # for every source, so that they stay comparable
+    if kind == "written":
+        pairs = written_examples(wrapper, args, is_instruct, sources)
     tokenizer.padding_side = "right"
-    if not isinstance(pairs, dict):
-        pairs = {args.measurement_rejected: pairs}
     pairs = {s: d for s, d in pairs.items() if d}
     if not pairs:
-        raise ValueError("No introspective/non-introspective pairs to measure. ...")
-    torch.save({"meta": meta, "pairs": pairs}, pairs_path)
-    return pairs
+        raise ValueError("The model gave no introspective/non-introspective pairs to measure. Try another strength or "
+                         "injection layer, or measurement_source=auto or written.")
+    torch.save({"meta": meta, "kind": kind, "pairs": pairs}, pairs_path)
+    return pairs, kind
 
 
 def load_attribution_inputs(args) -> SimpleNamespace:
@@ -1431,18 +1485,19 @@ def load_attribution_inputs(args) -> SimpleNamespace:
     train_examples = _filter_fitting(json.loads(data_path.read_text())["train"], tokenizer, args.max_seq_len)
     ref_logprobs = _load_ref_logprobs(args, run_dir / "adapter", train_examples)
     train_dataset = DPODataset(train_examples, tokenizer, _get_model_turn_marker(), args.max_seq_len)
-    measurement_datapoints = _load_measurement_pairs(args, wrapper, tokenizer, is_instruct, out_dir)
+    measurement_datapoints, query_kind = _load_measurement_pairs(args, wrapper, tokenizer, is_instruct, out_dir)
 
     return SimpleNamespace(
         out_dir=out_dir, wrapper=wrapper, tokenizer=tokenizer, train_examples=train_examples,
         train_dataset=train_dataset, ref_logprobs=ref_logprobs,
         measurement_datapoints=measurement_datapoints,
-        query_set_id=_query_set_id(args, measurement_datapoints),
+        query_set_id=_query_set_id(args, measurement_datapoints), query_kind=query_kind,
     )
 
 
 def build_query_datasets(args, inputs) -> Dict[str, List[Dict]]:
-    """Tokenized measurement pairs with unsteered reference log-probs, per rejected source."""
+    """Tokenized measurement pairs with unsteered reference log-probs, per rejected source.
+    Set measurement_strengths to have them cover several injection strengths."""
     return {src: attribution_examples(
                 inputs.wrapper, dps,
                 DPODataset(dps, inputs.tokenizer, _get_model_turn_marker(), args.max_seq_len))
@@ -1466,14 +1521,14 @@ def run_attributions(args, ekfac = None, pba = None):
     if pba:   # before prepare_model touches the modules
         results["pba"] = {src: run_pba(args, wrapper, inputs.train_examples, dps, out_dir, src)
                           for src, dps in inputs.measurement_datapoints.items()}
-        record_score_id(out_dir, "probe", inputs.query_set_id, results["pba"])
+        record_score_id(out_dir, "probe", inputs, results["pba"])
     if ekfac:
         query_datasets = build_query_datasets(args, inputs)
         wrapper.model.eval()
         ek = run_ekfac(args, wrapper, inputs.tokenizer, inputs.train_dataset, query_datasets, inputs.ref_logprobs,
                        inputs.query_set_id)
         (out_dir / "ekfac_scores.json").write_text(json.dumps({s: v[0].tolist() for s, v in ek.items()}))
-        record_score_id(out_dir, "ekfac", inputs.query_set_id, ek)
+        record_score_id(out_dir, "ekfac", inputs, ek)
         results["ekfac"] = ek
     wrapper.cleanup()
     return results
@@ -1482,8 +1537,8 @@ def run_attributions(args, ekfac = None, pba = None):
 
 def run_experiment(args):
     """Run the pipeline stages chosen by args.stage: data -> train -> attribution."""
-    if args.stage not in ("all", "data", "train", "attribution"):
-        raise ValueError(f"stage must be all, data, train or attribution, got {args.stage!r}")
+    if args.stage not in ("all", "data", "train", "queries", "attribution"):
+        raise ValueError(f"stage must be all, data, train, queries or attribution, got {args.stage!r}")
     resolve_layers(args)
     run_dir = _run_dir(args)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -1496,6 +1551,8 @@ def run_experiment(args):
         data_path = prepare_data(args)
     if args.stage in ("all", "train"):
         finetune(args, data_path)
+    if args.stage == "queries":   # so that EK-FAC and TrackStar can then run side by side
+        load_attribution_inputs(args).wrapper.cleanup()
     if args.stage in ("all", "attribution"):
         run_attributions(args)
 

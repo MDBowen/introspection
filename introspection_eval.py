@@ -23,6 +23,7 @@ from types import SimpleNamespace
 
 import torch
 
+from src.eval_utils import judge_model, was_judged
 from src.model_utils import load_model
 from utils.introspection_tools import (DEFAULT_EVAL_MAX_TOKENS, DEFAULT_EVAL_TEMPERATURE,
                                        DEFAULT_TEST_CONCEPTS, evaluate_introspection)
@@ -54,15 +55,6 @@ def prepare_dir(task_dir: Path, settings: dict, overwrite: bool) -> None:
         set_aside(task_dir / "results.json")
         set_aside(task_dir / "partial_results.json")
     settings_path.write_text(json.dumps(settings, indent=2))
-
-
-def was_judged(result: dict) -> bool:
-    evals = result.get("evaluations", {})
-    needed = ["claims_detection"]
-    if evals.get("claims_detection", {}).get("claims_detection"):
-        needed.append("correct_concept_identification")
-    raw = [evals.get(k, {}).get("raw_response") for k in needed]
-    return all(x and not str(x).startswith("ERROR") for x in raw)
 
 
 def check_judged(task_dir: Path) -> None:
@@ -110,7 +102,7 @@ def main(argv=None):
         "eval_max_tokens": DEFAULT_EVAL_MAX_TOKENS, "eval_temperature": DEFAULT_EVAL_TEMPERATURE,
         "overwrite": False,   # handled by prepare_dir
     })
-    settings = {"concepts": concepts, **{k: getattr(eval_args, k) for k in (
+    settings = {"concepts": concepts, "judge": judge_model(), **{k: getattr(eval_args, k) for k in (
         "model", "base_adapter", "dtype", "quantization", "injection_layer", "strength", "seed",
         "n_trials", "n_control", "eval_max_tokens", "eval_temperature")}}
     eval_dir = P._run_dir(args) / "introspection_eval"

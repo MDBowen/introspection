@@ -25,8 +25,8 @@ from pathlib import Path
 import torch
 from tqdm import tqdm
 
-from introspection_eval import load_original_model, prepare_dir, was_judged
-from src.eval_utils import LLMJudge, batch_evaluate, preprocess_responses_for_judge
+from introspection_eval import load_original_model, prepare_dir
+from src.eval_utils import LLMJudge, batch_evaluate, judge_model, preprocess_responses_for_judge, was_judged
 from src.vector_utils import extract_concept_vectors_batch, get_baseline_words
 from utils.introspection_tools import (DEFAULT_EVAL_MAX_TOKENS, DEFAULT_EVAL_TEMPERATURE, DEFAULT_TEST_CONCEPTS,
                                        _build_introspection_prompt, _tokenizer_has_gemma_tokens,
@@ -106,7 +106,7 @@ def main(argv=None):
         raise FileNotFoundError(f"No fine-tuned model at {info_path.parent}. Run the train stage first.")
 
     concepts = DEFAULT_TEST_CONCEPTS[:sweep.n_concepts]
-    settings = {"concepts": concepts, "strengths": sweep.strengths, "n_trials": sweep.n_trials,
+    settings = {"concepts": concepts, "judge": judge_model(), "strengths": sweep.strengths, "n_trials": sweep.n_trials,
                 "batch_size": sweep.batch_size,   # changes which random numbers a response gets
                 **{k: getattr(args, k) for k in ("model", "base_adapter", "dtype", "quantization",
                                                  "injection_layer", "seed")}}

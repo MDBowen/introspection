@@ -8,7 +8,7 @@ The gap between them is concepts the model could name but doesn't report by itse
 Strength 0 injects nothing: it shows how often the concept is named by luck.
 
 Runs on the original and the fine-tuned model. Needs a finished train stage and
-OPENAI_API_KEY. Takes every prototype.py flag and env var, plus those in main() below:
+a judge (OPENAI_API_KEY, or a local JUDGE_MODEL). Takes every prototype.py flag and env var, plus those in main() below:
 
     PROFILE=real python strength_sweep.py --strengths 0,1,2,4,6,8
 
@@ -19,7 +19,6 @@ import prototype as P   # first: loads .env before transformers is imported
 
 import argparse
 import json
-import os
 from pathlib import Path
 
 import numpy as np
@@ -28,7 +27,8 @@ from tqdm import tqdm
 
 from attribution_plots import identified
 from introspection_eval import load_original_model, prepare_dir
-from src.eval_utils import LLMJudge, batch_evaluate, judge_failures, judge_model, preprocess_responses_for_judge
+from src.eval_utils import (LLMJudge, batch_evaluate, check_judge_key, judge_failures, judge_model,
+                            preprocess_responses_for_judge)
 from src.vector_utils import extract_concept_vectors_batch, get_baseline_words
 from utils.introspection_tools import (DEFAULT_EVAL_MAX_TOKENS, DEFAULT_EVAL_TEMPERATURE, DEFAULT_TEST_CONCEPTS,
                                        _build_introspection_prompt, _tokenizer_has_gemma_tokens,
@@ -106,8 +106,7 @@ def main(argv=None):
         parser.error(f"--n-concepts must be 1-{len(DEFAULT_TEST_CONCEPTS)}; the other counts at least 1")
     args = P._build_args(rest)
     P.resolve_layers(args)
-    if not os.environ.get("OPENAI_API_KEY"):
-        raise RuntimeError("OPENAI_API_KEY is not set; the judge needs it.")
+    check_judge_key()
     info_path = P._full_model_dir(args) / "finetune_info.json"
     if not info_path.exists():
         raise FileNotFoundError(f"No fine-tuned model at {info_path.parent}. Run the train stage first.")
@@ -119,7 +118,7 @@ def main(argv=None):
                                                  "injection_layer", "seed")}}
     out_dir = P._run_dir(args) / "strength_sweep"
     n = 2 * len(sweep.strengths) * len(concepts) * sweep.n_trials
-    print(f"{n} responses per model, each judged with 1-2 API calls")
+    print(f"{n} responses per model, each judged once or twice")
 
     for name, load, extra in (("before", load_original_model, {}),
                               ("after", P.load_finetuned_model, {"finetune": json.loads(info_path.read_text())})):

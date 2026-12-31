@@ -32,6 +32,8 @@ terminal or %%bash cells in Jupyter:
     pip install -q -r requirements-train.txt -c /tmp/torch-pin.txt
     python -c "import torch; assert torch.cuda.is_available(), 'no GPU'; print(torch.cuda.get_device_name())"
     printf 'OPENAI_API_KEY=...\\nHF_HOME=/workspace/hf\\n' > .env   # not in git. The key is for the LLM judge
+    # Or a free judge on the GPU (48 GB+, 30 GB more disk). No key needed, and checked before it is used:
+    #   printf 'JUDGE_MODEL=Qwen/Qwen3-14B\\nHF_HOME=/workspace/hf\\n' > .env
 
     # 2. a small run first, to find any crash cheaply. Its graphs mean nothing.
     OUTPUT_ROOT=/workspace/shakedown python run_all.py --profile olmo1b --n-dpo-examples 60
@@ -52,6 +54,7 @@ The steps of run_all.py by hand, with the same profile and overrides each time:
     PROFILE=real python trackstar_attribution.py     # third attribution method
     PROFILE=real python introspection_eval.py        # introspection score before / after training
     PROFILE=real python strength_sweep.py            # identification vs forced identification by strength
+    PROFILE=real python judge_ablation.py            # optional: do other judges give the same results?
     PROFILE=real python validate_attribution.py      # optional: retrain on each method's top and bottom examples
     PROFILE=real python attribution_plots.py         # graphs and top / bottom example files
 

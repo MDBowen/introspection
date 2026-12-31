@@ -4,7 +4,7 @@ Injects concept vectors, asks the model whether it notices, and has the LLM judg
 the answers (utils.introspection_tools.evaluate_introspection). Both models get the same
 concepts, trials, layer, strength and seed. Each uses its own concept vectors.
 
-Needs a finished train stage and OPENAI_API_KEY. Takes every prototype.py flag and env
+Needs a finished train stage and a judge (OPENAI_API_KEY, or a local JUDGE_MODEL). Takes every prototype.py flag and env
 var, plus those in main() below:
 
     PROFILE=real python introspection_eval.py --n-concepts 20 --n-trials 10 --n-control 50
@@ -16,14 +16,13 @@ import prototype as P   # first: loads .env before transformers is imported
 
 import argparse
 import json
-import os
 import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import torch
 
-from src.eval_utils import judge_failures, judge_model
+from src.eval_utils import check_judge_key, judge_failures, judge_model
 from src.model_utils import load_model
 from utils.introspection_tools import (DEFAULT_EVAL_MAX_TOKENS, DEFAULT_EVAL_TEMPERATURE,
                                        DEFAULT_TEST_CONCEPTS, evaluate_introspection)
@@ -89,8 +88,7 @@ def main(argv=None):
         parser.error(f"--n-concepts must be 1-{len(DEFAULT_TEST_CONCEPTS)}; --n-trials and --n-control at least 1")
     args = P._build_args(rest)
     P.resolve_layers(args)
-    if not os.environ.get("OPENAI_API_KEY"):
-        raise RuntimeError("OPENAI_API_KEY is not set; the judge needs it.")
+    check_judge_key()
     info_path = P._full_model_dir(args) / "finetune_info.json"
     if not info_path.exists():
         raise FileNotFoundError(f"No fine-tuned model at {info_path.parent}. Run the train stage first.")

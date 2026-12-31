@@ -12,9 +12,16 @@ logs go to <run>/logs/<step>.log. Run the same command again to continue: finish
 skipped, and a changed setting reruns them. If a step fails, the ones that don't depend on
 it still run.
 
+With JUDGE_MODEL=Qwen/Qwen3-14B the judge is an open model on this GPU: free, no API key. It then
+first has to pass check_judge.py, and the steps that rely on it are skipped if it doesn't.
+
+--judge-ablation adds judge_ablation.py (off by default): several judges grade the same answers. To
+choose them: --judge-ablation Qwen/Qwen3-14B,microsoft/phi-4. It can also be run by itself.
+
 --validate adds validate_attribution.py (off by default, about 9 more short training runs).
 """
 import prototype as P   # first: loads .env
+from src.eval_utils import default_judges, is_local_judge, parse_judges
 
 import argparse
 import json
@@ -46,26 +53,38 @@ class Step:
     settings: dict = field(default_factory=dict)     # a finished step reruns if these change
 
 
-def build_steps(settings: dict, n_validate: int) -> List[Step]:
+def build_steps(settings: dict, n_validate: int, ablation_judges: List[str] = ()) -> List[Step]:
     """In order of priority: with one GPU they run in this order."""
+    local = is_local_judge()
+    judged = ["judge_check"] if local else []
     steps = [
         Step("train", ["prototype.py", "--stage", "train"]),
-        Step("queries", ["prototype.py", "--stage", "queries"], ["train"]),
+        *([Step("judge_check", ["check_judge.py"])] if local else []),
+        Step("queries", ["prototype.py", "--stage", "queries"],
+             ["train"] if settings.get("measurement_source") == "written" else ["train", *judged]),
         Step("attribution", ["prototype.py", "--stage", "attribution"], ["queries"]),
         Step("trackstar", ["trackstar_attribution.py"], ["queries"]),
-        Step("introspection_eval", ["introspection_eval.py"], ["train"]),
-        Step("strength_sweep", ["strength_sweep.py"], ["train"]),
+        Step("introspection_eval", ["introspection_eval.py"], ["train", *judged]),
+        Step("strength_sweep", ["strength_sweep.py"], ["train", *judged]),
     ]
+    if ablation_judges:   # without the last two it compares the judges on the labelled answers only
+        steps.append(Step("judge_ablation", ["judge_ablation.py", "--judges", ",".join(ablation_judges)],
+                          ["train"], after=["introspection_eval", "strength_sweep"]))
     steps += [Step(f"validate_{i}", ["validate_attribution.py", "--shard", f"{i}/{n_validate}"],
                    ["attribution", "trackstar"]) for i in range(1, n_validate + 1)]
     steps.append(Step("plots", ["attribution_plots.py"], ["train"], after=[s.name for s in steps[1:]], gpu=False))
     for s in steps:
+        if s.name == "judge_check":
+            s.settings = {"judge": P.judge_model()}
+            continue
         # Settings can also come from env vars, so all of them are passed on
         s.command = s.command + [x for k, v in settings.items() for x in (f"--{k.replace('_', '-')}", str(v))]
         s.settings = {k: v for k, v in settings.items() if k != "resume_from"
                       and not (s.name == "train" and k.startswith(NOT_FOR_TRAINING))}
         if s.name != "train":
             s.settings["judge"] = P.judge_model()
+        if s.name == "judge_ablation":
+            s.settings["judges"] = list(ablation_judges)
     return steps
 
 
@@ -109,7 +128,7 @@ def run_steps(steps: List[Step], gpus: List[str], log_dir: Path, poll: float = 2
                 if not all(n in status for n in [*step.needs, *step.after]):
                     continue
                 if (step.gpu and marker(step).exists() and marker(step).read_text() == wanted(step)
-                        and not rerun & set(step.needs)):
+                        and not rerun & {*step.needs, *step.after}):
                     status[step.name] = "done"
                     say(f"{step.name}: already finished")
                     continue
@@ -176,7 +195,7 @@ def total_ram() -> float:
     return ram / 1e9
 
 
-def preflight(args, gpus: List[str], run_dir: Path) -> None:
+def preflight(args, gpus: List[str], run_dir: Path, ablation_judges: List[str] = ()) -> None:
     """Check what would otherwise fail hours in. Raises if the run can't work; warns if it may not."""
     errors, warnings = [], []
 
@@ -186,9 +205,18 @@ def preflight(args, gpus: List[str], run_dir: Path) -> None:
         except Exception as e:
             errors.append(f"{label}: {type(e).__name__}: {str(e)[:300]}")
 
-    def judge():
+    def judge(name):
+        if is_local_judge(name):
+            from huggingface_hub import auth_check, model_info, try_to_load_from_cache
+            auth_check(name)   # raises if the model has to be requested first
+            weights = [f for f in model_info(name, files_metadata=True).siblings if f.rfilename.endswith(".safetensors")]
+            size = sum(f.size or 0 for f in weights) / 1e9
+            to_download = sum(f.size or 0 for f in weights
+                              if not isinstance(try_to_load_from_cache(name, f.rfilename), str)) / 1e9
+            judge_gb[name] = (size, to_download)
+            return f"{name}, {size:.0f} GB, runs on this machine"
         from src.eval_utils import LLMJudge
-        judge = LLMJudge()
+        judge = LLMJudge(model=name)
         answer = judge._call_judge("Is the sky blue on a clear day? End with a line saying Answer: YES or Answer: NO")
         if judge._parse_yes_no(answer) is not True:
             raise RuntimeError(f"unexpected answer {answer!r}")
@@ -210,15 +238,20 @@ def preflight(args, gpus: List[str], run_dir: Path) -> None:
         return dataset_info(DATASET).id
 
     configs = []
-    check("Judge", judge)
+    judge_gb = {}   # {open judge: (size, still to download)}
+    check("Judge", lambda: judge(P.judge_model()))
+    for name in ablation_judges:
+        if name != P.judge_model():
+            check("Judge to compare", lambda: judge(name))
     check("Model", model)
     check("Dataset", dataset)
 
     cov, disk = ekfac_size(args, configs[0]) if configs and "ekfac" in args.attribution_methods else (0, 0)
     free_disk = shutil.disk_usage(run_dir).free / 1e9
-    print(f"  Disk: {free_disk:.0f} GB free, about {disk + 30:.0f} GB needed")
-    if free_disk < disk + 30 and not (run_dir / "attribution" / "kronfluence").exists():
-        errors.append(f"Disk: {free_disk:.0f} GB free at {run_dir}, about {disk + 30:.0f} GB needed")
+    need_disk = disk + 30 + sum(d for _, d in judge_gb.values())
+    print(f"  Disk: {free_disk:.0f} GB free, about {need_disk:.0f} GB needed")
+    if free_disk < need_disk and not (run_dir / "attribution" / "kronfluence").exists():
+        errors.append(f"Disk: {free_disk:.0f} GB free at {run_dir}, about {need_disk:.0f} GB needed")
     ram = total_ram()
     print(f"  RAM: {ram:.0f} GB")
     if ram < disk + 16:   # kronfluence loads and merges whole factor files on the CPU
@@ -236,6 +269,13 @@ def preflight(args, gpus: List[str], run_dir: Path) -> None:
               f"about {need:.0f} GB needed for EK-FAC")
         if free and min(free) < need:
             warnings.append(f"EK-FAC may not fit on every GPU: raise --ekfac-partitions (now {args.ekfac_partitions})")
+        for name, (size, _) in judge_gb.items():
+            if name == P.judge_model():
+                if free and min(free) < size + 10:
+                    warnings.append(f"The judge may not fit: it needs about {size + 10:.0f} GB of GPU memory "
+                                    f"next to the tested model. Try JUDGE_MODEL=Qwen/Qwen3-8B")
+            elif free and min(free) < size + 6:
+                warnings.append(f"{name} may not fit: it needs about {size + 6:.0f} GB of GPU memory")
     for w in warnings:
         print(f"  Warning: {w}")
     if errors:
@@ -254,6 +294,8 @@ def main():
                                      allow_abbrev=False)
     parser.add_argument("--gpus", type=int, default=None, help="how many GPUs to use (default: all visible)")
     parser.add_argument("--validate", action="store_true", help="also retrain on each method's top and bottom examples")
+    parser.add_argument("--judge-ablation", nargs="?", type=parse_judges, const=True, default=None, metavar="JUDGES",
+                        help="also compare judges on the same answers (comma-separated; default: JUDGE_MODEL and some open ones)")
     parser.add_argument("--skip-preflight", action="store_true")
     opts, flags = parser.parse_known_args()
     known = {"--profile"} | {"--" + k.replace("_", "-") for k in P.SMOKE}
@@ -268,6 +310,8 @@ def main():
     if opts.validate and "ekfac" not in args.attribution_methods and "probe" not in args.attribution_methods:
         parser.error("--validate needs attribution scores")
 
+    judges = default_judges() if opts.judge_ablation is True else opts.judge_ablation or []
+
     gpus = visible_gpus()
     if opts.gpus is not None:
         if not 1 <= opts.gpus <= len(gpus):
@@ -278,11 +322,11 @@ def main():
     print(f"{args.model}, profile {args.profile}, output in {run_dir}")
     if not opts.skip_preflight:
         print("Preflight checks:")
-        preflight(args, gpus, run_dir)
+        preflight(args, gpus, run_dir, judges)
 
     print("Running:")
     settings = {k: v for k, v in vars(args).items() if k not in ("stage", "overwrite", "device")}
-    steps = build_steps(settings, len(gpus) if opts.validate else 0)
+    steps = build_steps(settings, len(gpus) if opts.validate else 0, judges)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit("Stopped"))   # so that kill also stops the steps
     status = run_steps(steps, gpus or [""], run_dir / "logs")
     bad = [n for n, s in status.items() if s != "done"]
@@ -291,6 +335,8 @@ def main():
               f"\nGraphs: {run_dir / 'attribution' / 'plots'}")
     else:
         print("\nNo graphs were made")
+    if status.get("judge_ablation") == "done":
+        print(f"\nJudges compared:\n{(run_dir / 'judge_ablation' / 'summary.txt').read_text()}")
     if bad:
         raise SystemExit(f"Not finished: {', '.join(bad)}. See {run_dir / 'logs'}; the same command continues from here.")
 

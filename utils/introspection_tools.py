@@ -10,7 +10,7 @@ import random
 import textwrap
 from tqdm import tqdm
 from src.vector_utils import extract_concept_vectors_batch as extract_concept_vectors_instruct_batch
-from src.eval_utils import preprocess_responses_for_judge, LLMJudge, batch_evaluate, compute_detection_and_identification_metrics, save_evaluation_results, judge_failures
+from src.eval_utils import preprocess_responses_for_judge, LLMJudge, batch_evaluate, compute_detection_and_identification_metrics, save_evaluation_results, judge_failures, release_local_judge
 
 from src.vector_utils import get_baseline_words
 
@@ -557,6 +557,7 @@ def introspective_examples(
             for r in processed
         ]
         evaluated = batch_evaluate(judge, processed, original_prompts)
+        release_local_judge()   # the attribution may follow in this process, and needs the memory
         if problem := judge_failures(evaluated):   # they would count as "did not detect"
             raise RuntimeError(problem)
         judge_metrics = compute_detection_and_identification_metrics(evaluated)

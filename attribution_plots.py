@@ -396,12 +396,13 @@ def plot_introspection(settings, results, path):
     ax.set_xticks(range(3), labels)
     ax.tick_params(axis="x", labelcolor=INK)
     ax.set_ylim(0, top * 1.25)
-    ax.yaxis.set_major_formatter(matplotlib.ticker.PercentFormatter(1, decimals=0))
+    ax.yaxis.set_major_formatter(matplotlib.ticker.PercentFormatter(1))
     ax.grid(axis="y")
     ax.legend(loc="upper left", bbox_to_anchor=(1, 1))
     save(fig, "Introspection before and after DPO training", path,
          f"{settings['model']}, layer {settings['injection_layer']}, strength "
-         f"{settings['strength']}. Bars show 95% intervals, treating trials as independent")
+         f"{settings['strength']}. Judge: {settings.get('judge', 'unknown')}.\n"
+         f"Bars show 95% intervals, treating trials as independent")
 
 
 def plot_strengths(settings, results, used, path):
@@ -423,14 +424,14 @@ def plot_strengths(settings, results, used, path):
         ax.set_title(f"{name.capitalize()} training")
         ax.set_xticks(x, [f"{s:g}" for s in x])
         ax.set_xlabel("Steering strength (0 = nothing injected)")
-        ax.yaxis.set_major_formatter(matplotlib.ticker.PercentFormatter(1, decimals=0))
+        ax.yaxis.set_major_formatter(matplotlib.ticker.PercentFormatter(1))
         ax.grid(axis="y")
     axes[0].set_ylim(bottom=0)
     axes[0].set_ylabel("Trials with the right concept")
     fig.legend(*axes[0].get_legend_handles_labels(), loc="outside lower center", ncol=3)
     save(fig, "Identification and forced identification by steering strength", path,
          f"{settings['model']}, layer {settings['injection_layer']}, {len(settings['concepts']) * settings['n_trials']} "
-         f"trials per point. Shaded: 95% intervals, treating trials as independent")
+         f"trials per point.\nJudge: {settings.get('judge', 'unknown')}. Shaded: 95% intervals, treating trials as independent")
 
 
 def load_validation(folder: Path, current_id):
@@ -541,6 +542,8 @@ def summarize(metrics_path: Path, attribution, introspection, sweep) -> str:
             lines.append(f"Best strength {name} training: " + (
                 f"{best:g}, with {share(free[best], identified)} detected and named"
                 if any(map(identified, free[best])) else "none, no thought was detected and named at any strength"))
+    if judges := {part[0]["judge"] for part in (introspection, sweep) if part and "judge" in part[0]}:
+        lines.append(f"Judged by: {', '.join(sorted(judges))}")
     if attribution:
         groups, info, validation = attribution
         kind = "written answers" if info["queries"] == "written" else "the model's own responses"

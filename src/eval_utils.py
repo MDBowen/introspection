@@ -7,6 +7,8 @@ This module handles:
 - Result aggregation and analysis
 """
 
+import argparse
+import gc
 import openai
 import os
 from collections import Counter
@@ -416,9 +418,103 @@ Answer: NO"""
 
 
 def judge_model() -> str:
-    """The judge, from the JUDGE_MODEL env var. The original gpt-4.1-mini shuts down on 2027-01-14."""
+    """The judge, from the JUDGE_MODEL env var: an OpenAI model, or a Hugging Face one with its
+    owner ("Qwen/Qwen3-14B"), which runs on this machine for free.
+    The original gpt-4.1-mini shuts down on 2027-01-14."""
     return os.environ.get("JUDGE_MODEL") or "gpt-6-luna"
 
+
+def is_local_judge(name: Optional[str] = None) -> bool:
+    return "/" in (name or judge_model())
+
+
+# Open judges to compare (judge_ablation.py): two sizes of one family, and another family
+OPEN_JUDGES = ("Qwen/Qwen3-14B", "Qwen/Qwen3-8B", "ibm-granite/granite-3.3-8b-instruct")
+
+
+def default_judges() -> List[str]:
+    """The judge in use, then the open ones. An OpenAI judge without a key is left out."""
+    main = [judge_model()] if is_local_judge() or os.environ.get("OPENAI_API_KEY") else []
+    return list(dict.fromkeys([*main, *OPEN_JUDGES]))
+
+
+def parse_judges(text: str) -> List[str]:
+    """Comma-separated judge names, for argparse."""
+    judges = list(dict.fromkeys(x.strip() for x in text.split(",") if x.strip()))
+    if len(judges) < 2:
+        raise argparse.ArgumentTypeError("give at least two different judges, separated by commas")
+    return judges
+
+
+def check_judge_key() -> None:
+    """Raise now rather than after generating the responses."""
+    if not is_local_judge() and not os.environ.get("OPENAI_API_KEY"):
+        raise RuntimeError("OPENAI_API_KEY is not set; the judge needs it. For a free judge that runs on the "
+                           "GPU, set JUDGE_MODEL=Qwen/Qwen3-14B.")
+
+
+_LOCAL_JUDGE = {}   # {model name: (model, tokenizer)}, loaded once per process
+
+
+def _load_local_judge(name: str):
+    if name not in _LOCAL_JUDGE:
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+        print(f"  Loading the judge {name}...")
+        tokenizer = AutoTokenizer.from_pretrained(name, padding_side="left")
+        if tokenizer.pad_token is None:
+            tokenizer.pad_token = tokenizer.eos_token
+        cuda = torch.cuda.is_available()
+        model = AutoModelForCausalLM.from_pretrained(
+            name, dtype=torch.bfloat16 if cuda else torch.float32, device_map={"": 0} if cuda else None).eval()
+        for k in ("temperature", "top_p", "top_k"):   # its sampling defaults; it doesn't sample here
+            setattr(model.generation_config, k, None)
+        _LOCAL_JUDGE[name] = (model, tokenizer)
+    return _LOCAL_JUDGE[name]
+
+
+def release_local_judge() -> None:
+    """Free its GPU memory, for when the same process has more to do."""
+    if _LOCAL_JUDGE:
+        import torch
+        _LOCAL_JUDGE.clear()
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
+def _local_replies(name: str, prompts: List[str], max_tokens: int, pbar=None, batch_size: int = 32) -> List[str]:
+    """The local judge's reply to each prompt, in order. Doesn't sample, so it is repeatable."""
+    import torch
+    model, tokenizer = _load_local_judge(name)
+    # enable_thinking=False: Qwen's hidden reasoning is long, and the prompts already ask for some
+    texts = [tokenizer.apply_chat_template([{"role": "user", "content": p}], tokenize=False,
+                                           add_generation_prompt=True, enable_thinking=False) for p in prompts]
+    order = sorted(range(len(texts)), key=lambda i: -len(texts[i]))   # similar lengths together, longest first
+    replies = [None] * len(texts)
+    start = 0
+    while start < len(order):
+        batch = order[start:start + batch_size]
+        try:
+            inputs = tokenizer([texts[i] for i in batch], return_tensors="pt", padding=True,
+                               add_special_tokens=False).to(model.device)
+            with torch.inference_mode():
+                out = model.generate(**inputs, max_new_tokens=max_tokens, do_sample=False,
+                                     pad_token_id=tokenizer.pad_token_id)
+        except torch.cuda.OutOfMemoryError:
+            if batch_size == 1:
+                raise
+            out = None   # retried outside this block, which still holds the failed batch's memory
+        if out is None:
+            batch_size //= 2
+            torch.cuda.empty_cache()
+            tqdm.write(f"  Judge: out of GPU memory, continuing with batches of {batch_size}")
+            continue
+        for i, reply in zip(batch, tokenizer.batch_decode(out[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)):
+            replies[i] = reply.strip() or "(no reply)"
+        start += len(batch)
+        if pbar:
+            pbar.update(len(batch))
+    return replies
 
 def was_judged(result: Dict) -> bool:
     """False if a judge call for this result failed; its evaluations then read as "no"."""
@@ -443,7 +539,7 @@ def judge_failures(results: List[Dict]) -> Optional[str]:
 
 
 class LLMJudge:
-    """LLM-based judge for evaluating responses using OpenAI API."""
+    """LLM-based judge for evaluating responses: an OpenAI model or a local one, see judge_model."""
 
     def __init__(
         self,
@@ -457,7 +553,7 @@ class LLMJudge:
         Initialize LLM judge.
 
         Args:
-            model: OpenAI model name (default: see judge_model)
+            model: OpenAI or Hugging Face model name (default: see judge_model)
             api_key: OpenAI API key (defaults to OPENAI_API_KEY env var)
             max_tokens: Max tokens for judge responses
             temperature: Sampling temperature
@@ -467,6 +563,8 @@ class LLMJudge:
         self.max_tokens = max_tokens
         self.temperature = temperature
         self.max_concurrent = max_concurrent
+        if is_local_judge(self.model_name):   # loaded when first used
+            return
 
         self.api_key = api_key or os.environ.get("OPENAI_API_KEY")
         if not self.api_key:
@@ -498,6 +596,9 @@ class LLMJudge:
         Returns:
             Judge's response
         """
+        if is_local_judge(self.model_name):
+            return _local_replies(self.model_name, [prompt], self.max_tokens)[0]
+
         create_kwargs = dict(
             model=self.model_name,
             messages=[{"role": "user", "content": prompt}],
@@ -586,6 +687,9 @@ class LLMJudge:
         Returns:
             List of judge responses
         """
+        if is_local_judge(self.model_name):
+            return _local_replies(self.model_name, prompts, self.max_tokens, pbar)
+
         all_responses = []
         self._retry_noted = False
 
@@ -1052,6 +1156,11 @@ class LLMJudge:
                 }
         else:
             identification_results = {}
+
+        replies = [e["raw_response"] for e in [*(claims_results[i] for i in regular_indices), *identification_results.values()]]
+        unclear = sum(not str(r).startswith("ERROR") and self._parse_yes_no(str(r)) is None for r in replies)
+        if unclear:
+            print(f"  {unclear} of {len(replies)} judge replies had no clear YES or NO: counted as NO")
 
         # Combine results
         evaluated_results = []

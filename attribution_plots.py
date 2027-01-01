@@ -70,8 +70,11 @@ def load_scores(attr_dir: Path) -> tuple:
             else:
                 values = json.loads((attr_dir / f"{method}_scores.json").read_text())[source]
             scores[method, source] = np.array(values, dtype=float)
-            if not np.isfinite(scores[method, source]).all():
-                raise ValueError(f"{METHODS[method]} ({source}) has NaN or infinite scores")
+            if bad := int((~np.isfinite(scores[method, source])).sum()):   # the other methods can still be drawn
+                print(f"  WARNING: {bad} of {len(values)} {METHODS[method]} ({source}) scores are NaN or infinite: leaving it out")
+                del scores[method, source]
+    if not scores:
+        raise ValueError(f"No usable attribution scores in {attr_dir}")
     if len({len(v) for v in scores.values()}) != 1:
         raise ValueError(f"Different numbers of training pairs: { {k: len(v) for k, v in scores.items()} }")
     info = next(iter(ids.values()))

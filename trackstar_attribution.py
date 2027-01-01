@@ -90,6 +90,20 @@ def collect_pair_gradients(model, dataset, loss_fn: Callable, collate_fn: Callab
     return {name: torch.cat(chunks) for name, chunks in collected.items()}
 
 
+def check_finite(grads: Grads, label: str) -> None:
+    bad = sorted({i for g in grads.values() for i in (~g.isfinite().all(dim=1)).nonzero()[:, 0].tolist()})
+    if bad:
+        raise RuntimeError(f"{len(bad)} {label} gradients are NaN or infinite, for pairs {bad[:20]}")
+
+
+def rescale(grads: Grads) -> Grads:
+    """Each pair's gradient divided by its largest entry. A pair that the model already gets right by a wide margin
+    has a gradient so small that its norm is rounded to 0. The size doesn't matter: it is normalized later anyway."""
+    largest = torch.stack([g.abs().amax(dim=1) for g in grads.values()]).amax(dim=0).double()[:, None]
+    largest[largest == 0] = 1
+    return {n: (g.double() / largest).float() for n, g in grads.items()}
+
+
 def fit_hessian(processor: GradientProcessor, grads: Grads, device) -> GradientProcessor:
     """processor with the autocorrelation matrix (1/N) G^T G of each module's gradients."""
     fitted = replace(processor, hessians={}, hessians_eigen={})
@@ -122,18 +136,27 @@ def score_pairs(train_grads: Grads, query_grads: Grads, hessian: GradientProcess
                 damping: float, device) -> torch.Tensor:
     """Cosine similarity [1, n_train] of the H^-1/2 preconditioned gradients.
 
-    Query gradients are summed first, as aggregate_query_gradients does in run_ekfac.
+    Query gradients are summed first, as aggregate_query_gradients does in run_ekfac. A pair without any
+    gradient left has no direction to compare, and no influence: it scores 0, as in EK-FAC.
     """
     preconditioner = DensePreconditioner.from_processor(
         hessian, inversion_cfg=InversionConfig(damping_factor=damping), power=-0.5, device=device)
     names = list(train_grads)
 
     def prepare(grads):
-        return normalize_and_aggregate_grads(preconditioner.apply(grads), names, unit_normalize=True, device=device)
+        return normalize_and_aggregate_grads(preconditioner.apply(rescale(grads)), names, unit_normalize=True, device=device)
 
     query = prepare({n: g.sum(0, keepdim=True) for n, g in query_grads.items()})
     train = prepare(train_grads)
-    return sum(query[n] @ train[n].T for n in names).cpu()
+    scores = sum(query[n] @ train[n].T for n in names).cpu()
+    empty = torch.stack([(g == 0).all(dim=1) for g in train_grads.values()]).all(dim=0).cpu()
+    if empty.any():
+        print(f"  {int(empty.sum())} of {len(empty)} training pairs have no gradient (the model already gets them right "
+              f"by a wide margin): their score is 0")
+        scores[:, empty] = 0
+    if not scores.isfinite().all():
+        raise RuntimeError(f"{int((~scores.isfinite()).sum())} of {scores.numel()} TrackStar scores are NaN or infinite")
+    return scores
 
 
 def run_trackstar(args, ts_args, wrapper, tokenizer, train_dataset, query_datasets, ref_logprobs):
@@ -154,11 +177,13 @@ def run_trackstar(args, ts_args, wrapper, tokenizer, train_dataset, query_datase
         processor=processor, batch_size=ts_args.batch_size)
 
     train_grads = collect(train_dataset, task.compute_train_loss, desc="  Training gradients")
+    check_finite(train_grads, "training")
     train_hessian = fit_hessian(processor, train_grads, device)
 
     results = {}
     for source, query_dataset in query_datasets.items():
         query_grads = collect(query_dataset, task.compute_measurement, desc=f"  Query gradients ({source})")
+        check_finite(query_grads, f"{source} query")
         hessian = train_hessian
         if ts_args.mix_hessians:
             hessian, lam = mix_hessians(train_hessian, fit_hessian(processor, query_grads, device),

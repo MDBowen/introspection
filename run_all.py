@@ -18,6 +18,10 @@ first has to pass check_judge.py, and the steps that rely on it are skipped if i
 --judge-ablation adds judge_ablation.py (off by default): several judges grade the same answers. To
 choose them: --judge-ablation Qwen/Qwen3-14B,microsoft/phi-4. It can also be run by itself.
 
+--layer-sweep adds layer_sweep.py (off by default): introspection by injection layer. With ref_model
+set, you can choose the layer before paying for the attribution: run prototype.py --stage train, then
+layer_sweep.py, then this. Without it, this would train again and the sweep would be out of date.
+
 --validate adds validate_attribution.py (off by default, about 9 more short training runs).
 """
 import prototype as P   # first: loads .env
@@ -51,7 +55,7 @@ class Step:
     settings: dict = field(default_factory=dict)     # a finished step reruns if these change
 
 
-def build_steps(settings: dict, n_validate: int, ablation_judges: List[str] = ()) -> List[Step]:
+def build_steps(settings: dict, n_validate: int, ablation_judges: List[str] = (), layer_sweep: bool = False) -> List[Step]:
     """In order of priority: with one GPU they run in this order."""
     local = is_local_judge()
     judged = ["judge_check"] if local else []
@@ -65,6 +69,8 @@ def build_steps(settings: dict, n_validate: int, ablation_judges: List[str] = ()
         Step("introspection_eval", ["introspection_eval.py"], ["train", *judged]),
         Step("strength_sweep", ["strength_sweep.py"], ["train", *judged]),
     ]
+    if layer_sweep:
+        steps.append(Step("layer_sweep", ["layer_sweep.py"], ["train", *judged]))
     if ablation_judges:   # without the last two it compares the judges on the labelled answers only
         steps.append(Step("judge_ablation", ["judge_ablation.py", "--judges", ",".join(ablation_judges)],
                           ["train"], after=["introspection_eval", "strength_sweep"]))
@@ -309,6 +315,7 @@ def main():
     parser.add_argument("--validate", action="store_true", help="also retrain on each method's top and bottom examples")
     parser.add_argument("--judge-ablation", nargs="?", type=parse_judges, const=True, default=None, metavar="JUDGES",
                         help="also compare judges on the same answers (comma-separated; default: JUDGE_MODEL and some open ones)")
+    parser.add_argument("--layer-sweep", action="store_true", help="also test other injection layers")
     parser.add_argument("--skip-preflight", action="store_true")
     opts, flags = parser.parse_known_args()
     known = {"--profile"} | {"--" + k.replace("_", "-") for k in P.SMOKE}
@@ -339,7 +346,7 @@ def main():
 
     print("Running:")
     settings = {k: v for k, v in vars(args).items() if k not in ("stage", "overwrite", "device")}
-    steps = build_steps(settings, len(gpus) if opts.validate else 0, judges)
+    steps = build_steps(settings, len(gpus) if opts.validate else 0, judges, opts.layer_sweep)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit("Stopped"))   # so that kill also stops the steps
     status = run_steps(steps, gpus or [""], run_dir / "logs")
     bad = [n for n, s in status.items() if s != "done"]

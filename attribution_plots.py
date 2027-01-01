@@ -1,9 +1,10 @@
 """Graphs and example files from saved attribution scores. Loads no model.
 
 Compares the probe, EK-FAC (prototype.py) and TrackStar (trackstar_attribution.py) scores
-of the DPO training pairs, using whichever exist. Also draws the introspection score before
-and after training (introspection_eval.py) and by steering strength (strength_sweep.py). Takes every prototype.py flag and env var, to
-find the run folder, plus those in main() below:
+of the DPO training pairs, using whichever exist. Also draws the introspection score before and
+after training (introspection_eval.py), by steering strength (strength_sweep.py) and by layer
+(layer_sweep.py). Takes every prototype.py flag and env var, to find the run folder, plus those in
+main() below:
 
     PROFILE=real python attribution_plots.py --top-n 100
 
@@ -357,19 +358,25 @@ def identified(r):   # forced trials count as detected
     return detected(r) and said(r, "correct_concept_identification", "correct_identification")
 
 
-def load_before_after(eval_dir: Path, finetune_info: Path, script: str):
+def best_cell(rows):
+    """The (layer, strength) with the most concepts detected and named, or None if there were none."""
+    hits = [(r["layer"], r["strength"]) for r in rows if r["strength"] > 0 and not r["forced"] and identified(r)]
+    return max(sorted(set(hits)), key=hits.count) if hits else None   # every cell has the same number of trials
+
+
+def load_before_after(eval_dir: Path, finetune_info: Path, script: str, models=("before", "after")):
     """(settings, {"before": results, "after": results}) saved by script, or None if it hasn't been run."""
-    files = {name: eval_dir / name / "results.json" for name in ("before", "after")}
+    files = {name: eval_dir / name / "results.json" for name in models}
     if not all(f.exists() for f in files.values()):
         print(f"  No finished {eval_dir.name} results: run {script} for that graph")
         return None
     settings = {n: json.loads((eval_dir / n / "settings.json").read_text()) for n in files}
     trained = settings["after"].pop("finetune")
-    if settings["before"] != settings["after"]:
+    if any(s != settings["after"] for s in settings.values()):
         raise ValueError(f"The before and after results in {eval_dir} used different settings; rerun {script}")
     if finetune_info.exists() and json.loads(finetune_info.read_text()) != trained:
         raise ValueError(f"The model was retrained after {eval_dir.name} was made; rerun {script}")
-    return settings["before"], {n: json.loads(f.read_text())["results"] for n, f in files.items()}
+    return settings["after"], {n: json.loads(f.read_text())["results"] for n, f in files.items()}
 
 
 def tested_models(model, ref_model=None) -> str:
@@ -436,6 +443,45 @@ def plot_strengths(settings, results, used, path):
     save(fig, "Identification and forced identification by steering strength", path,
          f"{tested_models(settings['model'], settings.get('ref_model'))}, layer {settings['injection_layer']}, {len(settings['concepts']) * settings['n_trials']} "
          f"trials per point.\nJudge: {settings.get('judge', 'unknown')}. Shaded: 95% intervals, treating trials as independent")
+
+
+def plot_layers(settings, results, used, path):
+    """One row per model. used: the injection layer of the attribution queries."""
+    panels = (("Detected a thought", False, detected), ("Detected and named it", False, identified),
+              ("Named it (detection prefilled)", True, identified))
+    layers, strengths = settings["layers"], settings["strengths"]
+    shades = LinearSegmentedColormap.from_list("blues", ["#7fb2ee", "#123f73"])(np.linspace(0, 1, len(strengths)))
+    fig, axes = plt.subplots(len(results), 3, figsize=(11, 3.5 * len(results) + 0.4), sharex=True, sharey=True,
+                             squeeze=False, layout="constrained")
+    for row, (name, rows) in zip(axes, results.items()):
+        for ax, (title, forced, test) in zip(row, panels):
+            def rate(strength, layer=None):
+                cell = [test(r) for r in rows if r["forced"] == forced and r["strength"] == strength
+                        and layer in (None, r["layer"])]
+                return sum(cell), len(cell)
+            for strength, color in zip(strengths, shades):
+                counts = [rate(strength, layer) for layer in layers]
+                ax.fill_between(layers, *np.array([wilson(k, n) for k, n in counts]).T, color=color, alpha=0.1, linewidth=0)
+                ax.plot(layers, [k / n for k, n in counts], color=color, linewidth=2, marker="o", markersize=7,
+                        markeredgecolor="white", markeredgewidth=1.5, label=f"Strength {strength:g}")
+            k, n = rate(0)
+            ax.axhline(k / n, color=INK2, linewidth=1.5, linestyle=":", label="Nothing injected")
+            if layers[0] <= used <= layers[-1]:
+                ax.axvline(used, color=INK2, linewidth=1.5, linestyle=(0, (6, 4)), zorder=1,
+                           label=f"Used for attribution ({used})")
+            ax.set_title(title if len(results) == 1 else f"{name.capitalize()} training: {title[0].lower()}{title[1:]}")
+            ax.set_xticks(layers)
+            ax.yaxis.set_major_formatter(matplotlib.ticker.PercentFormatter(1))
+            ax.grid(axis="y")
+        row[0].set_ylabel("Trials")
+    for ax in axes[-1]:
+        ax.set_xlabel("Injection layer")
+    axes[0, 0].set_ylim(bottom=0)
+    fig.legend(*axes[0, 0].get_legend_handles_labels(), loc="outside lower center", ncol=len(strengths) + 2)
+    models = settings["model"] if len(results) == 1 else tested_models(settings["model"], settings.get("ref_model"))
+    save(fig, "Introspection by injection layer", path,
+         f"{models}, {len(settings['concepts']) * settings['n_trials']} trials per point. Judge: {settings['judge']}.\n"
+         f"Shaded: 95% intervals, treating trials as independent")
 
 
 def load_validation(folder: Path, current_id):
@@ -516,7 +562,7 @@ def plot_attribution(attr_dir: Path, data_path: Path, opts, plots: Path, tables:
     return groups, info, validation
 
 
-def summarize(metrics_path: Path, attribution, introspection, sweep) -> str:
+def summarize(metrics_path: Path, attribution, introspection, sweep, layer_sweep=None) -> str:
     """The main numbers of a run. Parts that weren't run (None) are left out."""
     def share(rows, test):
         return f"{np.mean([test(r) for r in rows]):.1%}" if rows else "n/a"
@@ -546,7 +592,15 @@ def summarize(metrics_path: Path, attribution, introspection, sweep) -> str:
             lines.append(f"Best strength {name} training: " + (
                 f"{best:g}, with {share(free[best], identified)} detected and named"
                 if any(map(identified, free[best])) else "none, no thought was detected and named at any strength"))
-    if judges := {part[0]["judge"] for part in (introspection, sweep) if part and "judge" in part[0]}:
+    if layer_sweep:
+        for name, rows in layer_sweep[1].items():
+            best = best_cell(rows)
+            lines.append(f"Best layer {name} training: " + (
+                f"{best[0]} at strength {best[1]:g}, with "
+                + share([r for r in rows if (r["layer"], r["strength"]) == best and not r["forced"]], identified)
+                + " detected and named (the best of many settings, so probably a little too high)"
+                if best else "none, no thought was detected and named at any layer"))
+    if judges := {part[0]["judge"] for part in (introspection, sweep, layer_sweep) if part and "judge" in part[0]}:
         lines.append(f"Judged by: {', '.join(sorted(judges))}")
     if attribution:
         groups, info, validation = attribution
@@ -568,7 +622,7 @@ def summarize(metrics_path: Path, attribution, introspection, sweep) -> str:
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Attribution graphs. Also takes every prototype.py flag.",
                                      allow_abbrev=False)
-    parser.add_argument("--top-n", type=int, default=100, help="examples in each top file and each bottom file")
+    parser.add_argument("--top-n", type=int, default=300, help="examples in each top file and each bottom file")
     parser.add_argument("--n-show", type=int, default=10, help="highest and lowest examples in the graphs")
     opts, rest = parser.parse_known_args(argv)
     if opts.top_n < 1 or opts.n_show < 1:
@@ -586,7 +640,7 @@ def main(argv=None):
                     *tables.glob(f"{method}_*_bottom.csv")]:
             old.unlink()
     for name in ("method_correlation", "method_scatter", "top_overlap", "introspection_before_after",
-                 "identification_by_strength", "validation_steered", "validation_control"):
+                 "identification_by_strength", "introspection_by_layer", "validation_steered", "validation_control"):
         (plots / f"{name}.png").unlink(missing_ok=True)
     (attr_dir / "summary.txt").unlink(missing_ok=True)
     set_style()
@@ -600,8 +654,15 @@ def main(argv=None):
         plot_introspection(*introspection, plots / "introspection_before_after.png")
     if sweep := load_before_after(run_dir / "strength_sweep", finetune_info, "strength_sweep.py"):
         plot_strengths(*sweep, measurement_strengths(args), plots / "identification_by_strength.png")
+    layer_sweep = None
+    if (run_dir / "layer_sweep").exists():   # optional. With ref_model it only runs on the attributed model
+        layer_sweep = load_before_after(run_dir / "layer_sweep", finetune_info, "layer_sweep.py",
+                                        ("after",) if args.ref_model else ("before", "after"))
+    if layer_sweep:
+        P.resolve_layers(args)
+        plot_layers(*layer_sweep, args.injection_layer, plots / "introspection_by_layer.png")
     summary = (f"Models: {tested_models(args.model, args.ref_model)}\nTraining data: {args.hf_dataset_name}\n"
-               + summarize(run_dir / "adapter" / "metrics.jsonl", attribution, introspection, sweep))
+               + summarize(run_dir / "adapter" / "metrics.jsonl", attribution, introspection, sweep, layer_sweep))
     (attr_dir / "summary.txt").write_text(summary + "\n")
     print(f"\nSummary:\n{summary}")
 

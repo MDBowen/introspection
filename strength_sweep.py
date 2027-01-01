@@ -47,30 +47,29 @@ def build_prompts(wrapper, trial: int, is_instruct: bool):
     return {False: prompt, True: prompt + gap + PREFILL}, start
 
 
-def generate(wrapper, args, sweep, concepts, is_instruct: bool, partial_path: Path) -> list:
-    """All responses. Saved after each strength, so that an interrupted sweep can continue."""
+def generate(wrapper, args, sweep, runs, concepts, is_instruct: bool, partial_path: Path) -> list:
+    """All responses. runs: [(layer, strength, forced)]. Saved after each one, so that an interrupted sweep can continue."""
     rows = json.loads(partial_path.read_text()) if partial_path.exists() else []
-    done = {(r["strength"], r["forced"]) for r in rows}
-    todo = [(i, s, forced) for i, (s, forced) in enumerate((s, f) for s in sweep.strengths for f in (False, True))
-            if (s, forced) not in done]
+    done = {(r["layer"], r["strength"], r["forced"]) for r in rows}
+    todo = [(i, *run) for i, run in enumerate(runs) if run not in done]
     if not todo:
         return rows
 
     extract = extract_concept_vectors_batch if is_instruct else extract_concept_vectors_base_model_batch
-    vectors = extract(model=wrapper, concept_words=concepts, baseline_words=get_baseline_words(100),
-                      layer_idx=args.injection_layer)
+    vectors = {layer: extract(model=wrapper, concept_words=concepts, baseline_words=get_baseline_words(100), layer_idx=layer)
+               for layer in sorted({layer for _, layer, _, _ in todo})}
     trials = {t: build_prompts(wrapper, t, is_instruct) for t in range(1, sweep.n_trials + 1)}
     cells = [(c, t) for c in concepts for t in trials]
-    for i, strength, forced in tqdm(todo, desc="  Strengths (free and forced)"):
+    for i, layer, strength, forced in tqdm(todo, desc="  Settings (free and forced)"):
         torch.manual_seed(args.seed + i)   # responses are sampled; the same whether or not it was interrupted
         for b in range(0, len(cells), sweep.batch_size):
             batch = cells[b:b + sweep.batch_size]
             responses, _, _ = wrapper.generate_batch_with_multi_steering(
-                prompts=[trials[t][0][forced] for _, t in batch], layer_idx=args.injection_layer,
-                steering_vectors=[vectors[c] for c, _ in batch], strength=strength,
+                prompts=[trials[t][0][forced] for _, t in batch], layer_idx=layer,
+                steering_vectors=[vectors[layer][c] for c, _ in batch], strength=strength,
                 max_new_tokens=DEFAULT_EVAL_MAX_TOKENS, temperature=DEFAULT_EVAL_TEMPERATURE,
                 steering_start_positions=[trials[t][1] for _, t in batch])
-            rows += [{"concept": c, "trial": t, "strength": strength, "forced": forced, "injected": True,
+            rows += [{"concept": c, "trial": t, "layer": layer, "strength": strength, "forced": forced, "injected": True,
                       "trial_type": "forced_injection" if forced else "injection", "response": response}
                      for (c, t), response in zip(batch, responses)]
         partial_path.write_text(json.dumps(rows))
@@ -93,45 +92,48 @@ def print_table(rows: list) -> None:
         print(f"    {s:8g}   {rates[0]:18.1%}   {rates[1]:19.1%}")
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description="Identification by steering strength. Also takes every "
-                                                 "prototype.py flag.", allow_abbrev=False)
-    parser.add_argument("--strengths", type=lambda s: sorted({float(x) for x in s.split(",")}),
-                        default=[0.0, 1.0, 2.0, 4.0, 6.0, 8.0], help="comma-separated (default 0,1,2,4,6,8)")
+def add_count_flags(parser) -> None:
     parser.add_argument("--n-concepts", type=int, default=20, help=f"up to {len(DEFAULT_TEST_CONCEPTS)}")
     parser.add_argument("--n-trials", type=int, default=5, help="per concept, strength and condition")
     parser.add_argument("--batch-size", type=int, default=20, help="responses generated at once")
+
+
+def parse(parser, argv) -> tuple:
+    """(the sweep's own flags, prototype.py's settings)"""
     sweep, rest = parser.parse_known_args(argv)
     if not 1 <= sweep.n_concepts <= len(DEFAULT_TEST_CONCEPTS) or sweep.n_trials < 1 or sweep.batch_size < 1:
         parser.error(f"--n-concepts must be 1-{len(DEFAULT_TEST_CONCEPTS)}; the other counts at least 1")
     args = P._build_args(rest)
     P.resolve_layers(args)
+    return sweep, args
+
+
+def run_sweep(args, sweep, runs, settings, out_dir: Path, print_table, models=("before", "after")) -> None:
+    """Generate and judge every run on each model. Saves <out_dir>/<model>/results.json."""
     check_judge_key()
     info_path = P._full_model_dir(args) / "finetune_info.json"
     if not info_path.exists():
         raise FileNotFoundError(f"No fine-tuned model at {info_path.parent}. Run the train stage first.")
-
     concepts = DEFAULT_TEST_CONCEPTS[:sweep.n_concepts]
-    settings = {"concepts": concepts, "judge": judge_model(), "strengths": sweep.strengths, "n_trials": sweep.n_trials,
+    settings = {"concepts": concepts, "judge": judge_model(), "n_trials": sweep.n_trials,
                 "batch_size": sweep.batch_size,   # changes which random numbers a response gets
-                **{k: getattr(args, k) for k in ("model", "ref_model", "base_adapter", "dtype", "quantization",
-                                                 "injection_layer", "seed")}}
-    out_dir = P._run_dir(args) / "strength_sweep"
-    n = 2 * len(sweep.strengths) * len(concepts) * sweep.n_trials
-    print(f"{n} responses per model, each judged once or twice")
+                **{k: getattr(args, k) for k in ("model", "ref_model", "base_adapter", "dtype", "quantization", "seed")},
+                **settings}
+    print(f"{len(runs) * len(concepts) * sweep.n_trials} responses per model, each judged once or twice")
 
-    for name, load, extra in (("before", load_original_model, {}),
-                              ("after", P.load_finetuned_model, {"finetune": json.loads(info_path.read_text())})):
-        print(f"\nStrength sweep: {name} training")
+    load = {"before": load_original_model, "after": P.load_finetuned_model}
+    extra = {"before": {}, "after": {"finetune": json.loads(info_path.read_text())}}
+    for name in models:
+        print(f"\n{out_dir.name.replace('_', ' ').capitalize()}: {name} training")
         task_dir = out_dir / name
-        prepare_dir(task_dir, {**settings, **extra}, args.overwrite)
+        prepare_dir(task_dir, {**settings, **extra[name]}, args.overwrite)
         results_path, partial_path = task_dir / "results.json", task_dir / "partial_results.json"
         if results_path.exists():
             print("  Reusing finished results")
             continue
-        wrapper = load(args)
+        wrapper = load[name](args)
         wrapper.tokenizer.padding_side = "left"
-        rows = generate(wrapper, args, sweep, concepts, P._detect_model_is_instruct(wrapper.tokenizer), partial_path)
+        rows = generate(wrapper, args, sweep, runs, concepts, P._detect_model_is_instruct(wrapper.tokenizer), partial_path)
         wrapper.cleanup()   # one model in memory at a time
         del wrapper
         rows = judge(rows)
@@ -139,6 +141,18 @@ def main(argv=None):
         print_table(rows)
         partial_path.unlink()
     print(f"\nSaved to {out_dir}. Draw it with attribution_plots.py")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Identification by steering strength. Also takes every "
+                                                 "prototype.py flag.", allow_abbrev=False)
+    parser.add_argument("--strengths", type=lambda s: sorted({float(x) for x in s.split(",")}),
+                        default=[0.0, 1.0, 2.0, 4.0, 6.0, 8.0], help="comma-separated (default 0,1,2,4,6,8)")
+    add_count_flags(parser)
+    sweep, args = parse(parser, argv)
+    runs = [(args.injection_layer, s, forced) for s in sweep.strengths for forced in (False, True)]
+    run_sweep(args, sweep, runs, {"strengths": sweep.strengths, "injection_layer": args.injection_layer},
+              P._run_dir(args) / "strength_sweep", print_table)
 
 
 if __name__ == "__main__":

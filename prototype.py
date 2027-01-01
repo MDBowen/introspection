@@ -54,6 +54,7 @@ The steps of run_all.py by hand, with the same profile and overrides each time:
     PROFILE=real python trackstar_attribution.py     # third attribution method
     PROFILE=real python introspection_eval.py        # introspection score before / after training
     PROFILE=real python strength_sweep.py            # identification vs forced identification by strength
+    PROFILE=real python layer_sweep.py               # optional: which layer to inject at? Best before the attribution
     PROFILE=real python judge_ablation.py            # optional: do other judges give the same results?
     PROFILE=real python validate_attribution.py      # optional: retrain on each method's top and bottom examples
     PROFILE=real python attribution_plots.py         # graphs and top / bottom example files

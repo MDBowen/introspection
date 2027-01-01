@@ -70,7 +70,7 @@ def main(argv=None):
     runs += [(layer, s, forced) for layer in layers for s in strengths for forced in (False, True)]
     print(f"Layers {', '.join(map(str, layers))} of {n_layers}, strengths {', '.join(f'{s:g}' for s in strengths)}")
     run_sweep(args, sweep, runs, {"layers": layers, "strengths": strengths}, P._run_dir(args) / "layer_sweep",
-              print_table, ("after",) if args.ref_model else ("before", "after"))
+              print_table)
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ Use data attribution to capture behaviour on a dummy fine tuning set
 
 Running
 -------
-Settings start from a profile (PROFILE=smoke|real|olmo1b|test_ekfac_spedup, default smoke). Env vars named
+Settings start from a profile (PROFILE=smoke|real|olmo1b|..., see PROFILES; default smoke). Env vars named
 after a field in upper case override it (LR=2e-5, N_DPO_EXAMPLES=5000), and CLI
 flags override both (--lr 2e-5, --n-dpo-examples 5000). See SMOKE below for every
 field. RESUME=latest (or --resume-from latest) continues from the newest checkpoint.
@@ -68,6 +68,7 @@ train step only saves ref_model's log-probs for the DPO loss, "before" is ref_mo
 attribution is of model. hf_dataset_name must be the data it was trained on. Olmo 3 7B before and after Ai2's DPO:
     python run_all.py --profile olmo3_7b_no_post_train
 Rent an 80 GB GPU, 350 GB of disk and 200 GB of RAM (calculated, not measured). Do a small run first, as in step 2.
+--profile olmo3_7b_quick is a cheaper version of it: half the pairs, half the layers and a smaller strength sweep.
 """
 import os
 import sys
@@ -150,6 +151,9 @@ SMOKE = dict(
     # Each one other than this default gets its own run folder, see _run_dir
     hf_dataset_name=DEFAULT_DATASET,
 
+    skip_multi_turn=False,          # leave out pairs with more than one question (about 4% of Dolci): only the first
+                                    # question is used, and the answer is to the last. Always left out of other datasets
+
     ref_model = None,
 
     # LoRA
@@ -207,6 +211,8 @@ SMOKE = dict(
     # has fewer than min_measurement_pairs of the model's own
     measurement_source="auto",
     min_measurement_pairs=10,
+    quick_eval=False,               # fewer concepts and strengths in strength_sweep.py and layer_sweep.py. The before/after
+                                    # score and the query examples for attribution stay the same
     measurement_strengths=None,     # e.g. "2,4,8": collect and score queries at several strengths. None = just `strength`
 
     # Attribution cost. EK-FAC needs a matrix per module dimension: about 70 GB in total for
@@ -265,7 +271,20 @@ OLMO3_7B_no_post_train = {
 
 }
 
-PROFILES = {"smoke": SMOKE, "real": REAL, "olmo1b": OLMO1B, "test_ekfac_spedup": TEST_EKFAC_SPEDUP, "olmo3_7b_no_post_train": OLMO3_7B_no_post_train}
+# A quicker version, with its own folder. The before/after score is as in the full version
+OLMO3_7B_QUICK = {
+    **OLMO3_7B_no_post_train,
+    "n_dpo_examples": 1000,         # about 900 are scored
+    "skip_multi_turn": True,
+    "measurement_rejected": "steered",   # one query set: no control comparison
+    "attribution_layers": "16-31",  # EK-FAC and TrackStar see the second half of the model only
+    "ekfac_partitions": 2,          # half the layers in half the passes: the same GPU memory
+    "quick_eval": True,
+    "output_dir": "analysis/compare_olmo_7b_quick",
+}
+
+PROFILES = {"smoke": SMOKE, "real": REAL, "olmo1b": OLMO1B, "test_ekfac_spedup": TEST_EKFAC_SPEDUP, "olmo3_7b_no_post_train": OLMO3_7B_no_post_train,
+            "olmo3_7b_quick": OLMO3_7B_QUICK}
 _ENV_ALIASES = {"resume_from": ["RESUME"]}   # extra env var names, checked after the field's own
 
 
@@ -495,6 +514,7 @@ def generate_task_data_dpo_external(
     dpo_include_domains: list = None,
     hf_dataset_name: str = DEFAULT_DATASET,
     seed: int = 0,
+    skip_multi_turn: bool = False,
     **kwargs,
 ) -> List[Dict]:
     """DPO pairs from a preference dataset on Hugging Face. See _conversation for the formats it can have.
@@ -532,8 +552,8 @@ def generate_task_data_dpo_external(
             continue
 
         # Only the first question is used as the prompt, so the last answer of a longer conversation
-        # doesn't belong to it. Dolci's few are kept: leaving them out would change which pairs are drawn.
-        if hf_dataset_name != DEFAULT_DATASET and sum(m["role"] == "user" for m in chosen_msgs) > 1:
+        # doesn't belong to it. Dolci's few are kept by default: leaving them out changes which pairs are drawn.
+        if (skip_multi_turn or hf_dataset_name != DEFAULT_DATASET) and sum(m["role"] == "user" for m in chosen_msgs) > 1:
             skipped += 1
             continue
 
@@ -1144,6 +1164,8 @@ def prepare_data(args) -> Path:
     data_dir.mkdir(parents=True, exist_ok=True)
     data_path = data_dir / "data.json"
     meta = {"model": args.model, "dataset": args.hf_dataset_name, "n_dpo_examples": args.n_dpo_examples, "seed": args.seed}
+    if args.skip_multi_turn:   # only then, so that older files still match
+        meta["skip_multi_turn"] = True
 
     print(f"\nPreparing DPO data for {args.model} ({args.n_dpo_examples} examples of {args.hf_dataset_name}, seed={args.seed})")
 
@@ -1176,6 +1198,7 @@ def prepare_data(args) -> Path:
         dpo_include_domains=getattr(args, 'dpo_include_domains', None),
         hf_dataset_name=args.hf_dataset_name,
         seed=args.seed,
+        skip_multi_turn=args.skip_multi_turn,
     )
 
     # Train/test split (simple seeded random split for all DPO ablation tasks)

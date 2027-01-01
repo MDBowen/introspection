@@ -38,12 +38,13 @@ plt = A.plt
 FIELDS = ("concept", "trial", "trial_type", "strength", "injected", "response", "evaluations")
 
 
-def load_answers(run_dir: Path, finetune_info: Path, limit: int) -> list:
-    """The answers saved by the run, at most limit from each model and experiment."""
+def load_answers(run_dir: Path, finetune_info: Path, limit: int, swept=("before", "after")) -> list:
+    """The answers saved by the run, at most limit from each model and experiment. swept: models in the strength sweep."""
     rows = []
     for source in ("introspection_eval", "strength_sweep"):
         try:
-            loaded = A.load_before_after(run_dir / source, finetune_info, f"{source}.py")
+            loaded = A.load_before_after(run_dir / source, finetune_info, f"{source}.py",
+                                         swept if source == "strength_sweep" else ("before", "after"))
         except ValueError as e:
             print(f"  Left out: {e}")
             continue
@@ -103,11 +104,14 @@ def summarize(graded: dict, rows: list) -> str:
     for title, which, where in SCORES:
         if not any(all(r[k] == x for k, x in where.items()) for r in rows):
             continue
-        lines.append(f"\n{title}, before -> after training:")
+        both = any(r["source"] == where["source"] and r["model"] == "before" for r in rows)
+        lines.append(f"\n{title}, {'before -> after' if both else 'after'} training:")
         for j, g in graded.items():
             (k0, n0), (k1, n1) = (count(rows, g["answers"], which, model=m, **where) for m in ("before", "after"))
             if n0 and n1:
                 lines.append(f"  {j:<{width}}{k0 / n0:6.1%} -> {k1 / n1:6.1%}  ({100 * (k1 / n1 - k0 / n0):+.1f} points)")
+            elif n1:
+                lines.append(f"  {j:<{width}}{k1 / n1:6.1%}")
     if rows and len(graded) > 1:
         free = [i for i, r in enumerate(rows) if not r["forced"]]
         lines.append("\nAgreement on the run's answers: same verdict, and kappa (1 = always agree, 0 = as by chance):")
@@ -192,7 +196,7 @@ def main(argv=None) -> None:
     out_dir = run_dir / "judge_ablation"
     (out_dir / "verdicts").mkdir(parents=True, exist_ok=True)
     print(f"Judges: {', '.join(judges)}\nAnswers from {run_dir}:")
-    rows = load_answers(run_dir, P._full_model_dir(args) / "finetune_info.json", opts.max_answers)
+    rows = load_answers(run_dir, P._full_model_dir(args) / "finetune_info.json", opts.max_answers, A.swept_models(args))
     if not rows:
         print("  None: comparing on the answers labelled by hand only")
     answers_id = hashlib.sha256(json.dumps([repr(CASES), rows], sort_keys=True).encode()).hexdigest()

@@ -42,7 +42,8 @@ from pathlib import Path
 from typing import List
 
 # Settings that training doesn't use: changing them must not retrain the model
-NOT_FOR_TRAINING = ("measurement_", "attribution_", "ekfac_", "strength", "injection_layer", "pba_layer")
+NOT_FOR_TRAINING = ("measurement_", "attribution_", "ekfac_", "strength", "injection_layer", "pba_layer",
+                    "quick_eval")
 
 
 @dataclass

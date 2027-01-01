@@ -379,6 +379,12 @@ def load_before_after(eval_dir: Path, finetune_info: Path, script: str, models=(
     return settings["after"], {n: json.loads(f.read_text())["results"] for n, f in files.items()}
 
 
+def swept_models(args) -> tuple:
+    """The strength and layer sweeps help to choose settings for the attribution. With ref_model set nothing is
+    trained by us, so they only run on the attributed model. introspection_eval.py always compares both."""
+    return ("after",) if args.ref_model else ("before", "after")
+
+
 def tested_models(model, ref_model=None) -> str:
     return f"{ref_model} (before) and {model} (after)" if ref_model else model
 
@@ -418,7 +424,9 @@ def plot_introspection(settings, results, path):
 
 def plot_strengths(settings, results, used, path):
     """Identification against forced identification, by strength. used: strengths of the attribution queries."""
-    fig, axes = plt.subplots(1, 2, figsize=(10, 3.9), sharey=True, layout="constrained")
+    single = len(results) == 1
+    fig, axes = plt.subplots(1, len(results), figsize=(7.5 if single else 10, 3.9), sharey=True, squeeze=False, layout="constrained")
+    axes = axes[0]
     x = settings["strengths"]
     for ax, (name, rows) in zip(axes, results.items()):
         for forced, label, color in ((True, "Forced identification (detection prefilled)", HIGH),
@@ -432,16 +440,18 @@ def plot_strengths(settings, results, used, path):
         for i, u in enumerate(u for u in used if x[0] <= u <= x[-1]):
             ax.axvline(u, color=INK2, linewidth=1.5, linestyle=(0, (6, 4)), zorder=1,
                        label=None if i else f"Used for attribution ({', '.join(f'{v:g}' for v in used)})")
-        ax.set_title(f"{name.capitalize()} training")
+        if not single:
+            ax.set_title(f"{name.capitalize()} training")
         ax.set_xticks(x, [f"{s:g}" for s in x])
         ax.set_xlabel("Steering strength (0 = nothing injected)")
         ax.yaxis.set_major_formatter(matplotlib.ticker.PercentFormatter(1))
         ax.grid(axis="y")
     axes[0].set_ylim(bottom=0)
     axes[0].set_ylabel("Trials with the right concept")
-    fig.legend(*axes[0].get_legend_handles_labels(), loc="outside lower center", ncol=3)
+    fig.legend(*axes[0].get_legend_handles_labels(), loc="outside lower center", ncol=1 if single else 3)
+    models = settings["model"] if single else tested_models(settings["model"], settings.get("ref_model"))
     save(fig, "Identification and forced identification by steering strength", path,
-         f"{tested_models(settings['model'], settings.get('ref_model'))}, layer {settings['injection_layer']}, {len(settings['concepts']) * settings['n_trials']} "
+         f"{models}, layer {settings['injection_layer']}, {len(settings['concepts']) * settings['n_trials']} "
          f"trials per point.\nJudge: {settings.get('judge', 'unknown')}. Shaded: 95% intervals, treating trials as independent")
 
 
@@ -652,12 +662,11 @@ def main(argv=None):
     finetune_info = P._full_model_dir(args) / "finetune_info.json"
     if introspection := load_before_after(run_dir / "introspection_eval", finetune_info, "introspection_eval.py"):
         plot_introspection(*introspection, plots / "introspection_before_after.png")
-    if sweep := load_before_after(run_dir / "strength_sweep", finetune_info, "strength_sweep.py"):
+    if sweep := load_before_after(run_dir / "strength_sweep", finetune_info, "strength_sweep.py", swept_models(args)):
         plot_strengths(*sweep, measurement_strengths(args), plots / "identification_by_strength.png")
     layer_sweep = None
-    if (run_dir / "layer_sweep").exists():   # optional. With ref_model it only runs on the attributed model
-        layer_sweep = load_before_after(run_dir / "layer_sweep", finetune_info, "layer_sweep.py",
-                                        ("after",) if args.ref_model else ("before", "after"))
+    if (run_dir / "layer_sweep").exists():   # optional
+        layer_sweep = load_before_after(run_dir / "layer_sweep", finetune_info, "layer_sweep.py", swept_models(args))
     if layer_sweep:
         P.resolve_layers(args)
         plot_layers(*layer_sweep, args.injection_layer, plots / "introspection_by_layer.png")

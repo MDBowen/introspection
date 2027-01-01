@@ -11,6 +11,8 @@ __pycache__/
 # Jupyter
 .ipynb_checkpoints/
 
+# I dont actually need to change bergson
+bergson/
 
 .claude
 

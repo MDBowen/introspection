@@ -5,7 +5,9 @@
 
 Takes every prototype.py flag, and passes them to each step. Each step is its own process on
 one GPU. Training comes first and uses one GPU; the steps after it run side by side if there
-are more, so more than two GPUs save little time.
+are more. EK-FAC, the longest, is then also split: each GPU takes an equal share of the layers
+(steps ekfac_1, ekfac_2, ...), and the last to finish adds up the scores. Keep the number of GPUs
+the same when you continue a run, or EK-FAC starts again.
 
 Prints how far each running step is once a minute, and the main results at the end. Full
 logs go to <run>/logs/<step>.log. Run the same command again to continue: finished steps are
@@ -54,19 +56,28 @@ class Step:
     needs: List[str] = field(default_factory=list)
     after: List[str] = field(default_factory=list)   # wait for these, but run even if they failed
     gpu: bool = True
+    override: dict = field(default_factory=dict)     # settings that differ from the rest of the run
     settings: dict = field(default_factory=dict)     # a finished step reruns if these change
 
 
-def build_steps(settings: dict, n_validate: int, ablation_judges: List[str] = (), layer_sweep: bool = False) -> List[Step]:
-    """In order of priority: with one GPU they run in this order."""
+def build_steps(settings: dict, n_validate: int, ablation_judges: List[str] = (), layer_sweep: bool = False,
+                n_ekfac: int = 1) -> List[Step]:
+    """In order of priority: with one GPU they run in this order. n_ekfac: split EK-FAC into this many steps."""
     local = is_local_judge()
     judged = ["judge_check"] if local else []
+    attribution = [Step("attribution", ["prototype.py", "--stage", "attribution"], ["queries"])]
+    if n_ekfac > 1:   # the attribution step keeps the other methods, if there are any
+        others = ",".join(m for m in settings["attribution_methods"].split(",") if m.strip() != "ekfac")
+        attribution[0].override = {"attribution_methods": others}
+        attribution = attribution[:bool(others)] + [
+            Step(f"ekfac_{i}", ["prototype.py", "--stage", "ekfac"], ["queries"], override={"ekfac_shard": f"{i}/{n_ekfac}"})
+            for i in range(1, n_ekfac + 1)]
     steps = [
         Step("train", ["prototype.py", "--stage", "train"]),
         *([Step("judge_check", ["check_judge.py"])] if local else []),
         Step("queries", ["prototype.py", "--stage", "queries"],
              ["train"] if settings.get("measurement_source") == "written" else ["train", *judged]),
-        Step("attribution", ["prototype.py", "--stage", "attribution"], ["queries"]),
+        *attribution,
         Step("trackstar", ["trackstar_attribution.py"], ["queries"]),
         Step("introspection_eval", ["introspection_eval.py"], ["train", *judged]),
         Step("strength_sweep", ["strength_sweep.py"], ["train", *judged]),
@@ -77,15 +88,16 @@ def build_steps(settings: dict, n_validate: int, ablation_judges: List[str] = ()
         steps.append(Step("judge_ablation", ["judge_ablation.py", "--judges", ",".join(ablation_judges)],
                           ["train"], after=["introspection_eval", "strength_sweep"]))
     steps += [Step(f"validate_{i}", ["validate_attribution.py", "--shard", f"{i}/{n_validate}"],
-                   ["attribution", "trackstar"]) for i in range(1, n_validate + 1)]
+                   [*(s.name for s in attribution), "trackstar"]) for i in range(1, n_validate + 1)]
     steps.append(Step("plots", ["attribution_plots.py"], ["train"], after=[s.name for s in steps[1:]], gpu=False))
     for s in steps:
         if s.name == "judge_check":
             s.settings = {"judge": P.judge_model()}
             continue
         # Settings can also come from env vars, so all of them are passed on
-        s.command = s.command + [x for k, v in settings.items() for x in (f"--{k.replace('_', '-')}", str(v))]
-        s.settings = {k: v for k, v in settings.items() if k != "resume_from"
+        own = {**settings, **s.override}
+        s.command = s.command + [x for k, v in own.items() for x in (f"--{k.replace('_', '-')}", str(v))]
+        s.settings = {k: v for k, v in own.items() if k != "resume_from"
                       and not (s.name == "train" and k.startswith(NOT_FOR_TRAINING))}
         if s.name != "train":
             s.settings["judge"] = P.judge_model()
@@ -189,6 +201,15 @@ def ekfac_size(args, config) -> tuple:
     n, h, i = len(_parse_layers(args.attribution_layers, config.num_hidden_layers)), config.hidden_size, config.intermediate_size
     cov = 4 * n * (8 * h * h + 3 * (h * h + i * i)) / 1e9   # 4 attention and 3 MLP matrices per layer
     return cov, 2 * cov + 4 * n * (4 * h * h + 3 * h * i) / 1e9
+
+
+def ekfac_shares(args, n_gpus: int) -> int:
+    """Into how many steps to split EK-FAC: one per GPU, each with at least one layer."""
+    if n_gpus < 2 or "ekfac" not in args.attribution_methods:
+        return 1
+    from transformers import AutoConfig
+    config = AutoConfig.from_pretrained(P.MODEL_NAME_MAP.get(args.model, args.model), trust_remote_code=True)
+    return min(n_gpus, len(_parse_layers(args.attribution_layers, getattr(config, "text_config", config).num_hidden_layers)))
 
 
 def total_ram() -> float:
@@ -333,6 +354,8 @@ def main():
     if P._cast(os.environ.get("OVERWRITE", "false"), False, "OVERWRITE"):
         parser.error("unset OVERWRITE: each step would replace the query examples of the one before")
     args = P._build_args(flags)
+    if args.ekfac_shard:
+        parser.error("ekfac_shard can't be used here: it is set for each step, one share per GPU")
     if opts.validate and "ekfac" not in args.attribution_methods and "probe" not in args.attribution_methods:
         parser.error("--validate needs attribution scores")
 
@@ -351,8 +374,9 @@ def main():
         preflight(args, gpus, run_dir, judges)
 
     print("Running:")
-    settings = {k: v for k, v in vars(args).items() if k not in ("stage", "overwrite", "device")}
-    steps = build_steps(settings, len(gpus) if opts.validate else 0, judges, opts.layer_sweep)
+    settings = {k: v for k, v in vars(args).items() if k not in ("stage", "overwrite", "device", "ekfac_shard")}
+    steps = build_steps(settings, len(gpus) if opts.validate else 0, judges, opts.layer_sweep,
+                        ekfac_shares(args, len(gpus)))
     signal.signal(signal.SIGTERM, lambda *_: sys.exit("Stopped"))   # so that kill also stops the steps
     status = run_steps(steps, gpus or [""], run_dir / "logs")
     bad = [n for n, s in status.items() if s != "done"]

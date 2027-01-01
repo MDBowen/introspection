@@ -14,7 +14,7 @@ Settings start from a profile (PROFILE=smoke|real|olmo1b|..., see PROFILES; defa
 after a field in upper case override it (LR=2e-5, N_DPO_EXAMPLES=5000), and CLI
 flags override both (--lr 2e-5, --n-dpo-examples 5000). See SMOKE below for every
 field. RESUME=latest (or --resume-from latest) continues from the newest checkpoint.
-STAGE=data|train|queries|attribution runs one part of the pipeline (default: all).
+STAGE=data|train|queries|attribution|ekfac runs one part of the pipeline (default: all).
 Training saves the LoRA adapter and a full merged model (<run>/finetuned/<name>);
 attribution reloads that full model.
 Outputs go to $OUTPUT_ROOT/<output_dir> (OUTPUT_ROOT defaults to this folder).
@@ -113,7 +113,7 @@ from kronfluence.utils.common.factor_arguments import all_low_precision_factor_a
 from kronfluence.utils.common.score_arguments import all_low_precision_score_arguments
 from kronfluence.arguments import ScoreArguments
 
-from utils.kronfluence_utils import AttributionTask
+from utils.kronfluence_utils import AttributionTask, _parse_layers
 
 from src.model_utils import MODEL_NAME_MAP
 from src.model_utils import load_model
@@ -197,9 +197,9 @@ SMOKE = dict(
     base_adapter=None,
     overwrite=False,                # rebuild data.json and the reference-logprob cache
 
-    # Which part of the pipeline to run: all | data | train | queries | attribution
+    # Which part of the pipeline to run: all | data | train | queries | attribution | ekfac
     # (train also prepares data if missing; queries only generates the query pairs, which
-    # attribution otherwise does itself; both of those need a finished train stage)
+    # attribution otherwise does itself; ekfac is attribution without the probe; these need a finished train stage)
     stage="all",
     attribution_split="train",      # which data.json split perform_attribution scores
     # Rejected side of the EK-FAC measurement pairs: "steered" (a steered response that
@@ -220,6 +220,8 @@ SMOKE = dict(
     attribution_methods="probe,ekfac",   # what prototype.py runs; TrackStar has its own script
     attribution_layers="all",       # decoder layers EK-FAC and TrackStar score: "all", "20" or "20-31"
     ekfac_partitions=1,             # split the modules into this many passes: less GPU memory, more time
+    ekfac_shard=None,               # "1/2": EK-FAC on the first half of attribution_layers only, for one of two GPUs. The
+                                    # shares are added up once all are done. run_all.py sets this if it has several GPUs
     ekfac_batch_size=16,            # pairs per batch (two rows each)
     ekfac_fit_examples=0,           # fit the factors on this many training pairs (0 = all). Every pair is still scored
     ekfac_tf32=False,               # faster, slightly less precise float32 matrix products on the GPU
@@ -1671,6 +1673,49 @@ def build_query_datasets(args, inputs) -> Dict[str, List[Dict]]:
             for src, dps in inputs.measurement_datapoints.items()}
 
 
+def ekfac_share(args, n_layers: int) -> SimpleNamespace:
+    """args for the layers and partitions of args.ekfac_shard ("i/n")."""
+    i, n = (int(x) for x in args.ekfac_shard.split("/"))
+    layers = _parse_layers(args.attribution_layers, n_layers)
+    if not 1 <= i <= n <= len(layers):
+        raise ValueError(f"ekfac_shard={args.ekfac_shard!r}: need i/n with 1 <= i <= n <= {len(layers)}, the number of layers")
+    share = layers[(i - 1) * len(layers) // n:i * len(layers) // n]
+    return SimpleNamespace(**{**vars(args), "attribution_layers": f"{share[0]}-{share[-1]}",
+                              "ekfac_partitions": math.ceil(args.ekfac_partitions * len(share) / len(layers))})
+
+
+def merge_ekfac_shares(args, inputs, scores: Dict[str, torch.Tensor]):
+    """Save this share's scores. Returns the sum over all shares, or None if some aren't done yet.
+
+    EK-FAC treats every module separately, so a pair's score is a sum over the modules and
+    the shares can be computed apart. The last one to finish finds the others' files.
+    """
+    i, n = (int(x) for x in args.ekfac_shard.split("/"))
+    folder = inputs.out_dir / "ekfac_shares"
+    folder.mkdir(exist_ok=True)
+    # The query set ID covers the model, the data, the queries and attribution_layers
+    settings = {"id": inputs.query_set_id, "shares": n, "fit_examples": args.ekfac_fit_examples, "tf32": args.ekfac_tf32}
+    path = folder / f"{i}of{n}.json"
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps({"settings": settings, "scores": {s: v[0].tolist() for s, v in scores.items()}}))
+    temporary.replace(path)   # in one go: another share may be reading it
+
+    total, missing = None, []
+    for j in range(1, n + 1):
+        file = folder / f"{j}of{n}.json"
+        share = json.loads(file.read_text()) if file.exists() else {}
+        if share.get("settings") != settings:
+            missing.append(f"{j}/{n}")
+            continue
+        found = {s: torch.tensor([v], dtype=torch.float64) for s, v in share["scores"].items()}
+        total = {s: total[s] + v for s, v in found.items()} if total else found
+    if missing:
+        print(f"  EK-FAC share {i}/{n} is done. Still needed: {', '.join(missing)}")
+        return None
+    print(f"  All {n} EK-FAC shares are done: added up")
+    return total
+
+
 def run_attributions(args, ekfac = None, pba = None):
     """ekfac and pba default to whether args.attribution_methods names them."""
     methods = {m.strip() for m in args.attribution_methods.split(",")}
@@ -1692,13 +1737,23 @@ def run_attributions(args, ekfac = None, pba = None):
     if ekfac:
         query_datasets = build_query_datasets(args, inputs)
         wrapper.model.eval()
-        ek = run_ekfac(args, wrapper, inputs.tokenizer, inputs.train_dataset, query_datasets, inputs.ref_logprobs,
-                       inputs.query_set_id)
-        (out_dir / "ekfac_scores.json").write_text(json.dumps({s: v[0].tolist() for s, v in ek.items()}))
-        record_score_id(out_dir, "ekfac", inputs, ek)
-        for src, v in ek.items():
-            print_scores("EK-FAC", src, v[0].tolist())
-        results["ekfac"] = ek
+        ek_args, cache_id = args, inputs.query_set_id
+        if args.ekfac_shard:
+            ek_args = ekfac_share(args, wrapper.n_layers)
+            cache_id = f"{cache_id}_layers{ek_args.attribution_layers}"
+            print(f"  EK-FAC share {args.ekfac_shard}: layers {ek_args.attribution_layers}")
+        ek = run_ekfac(ek_args, wrapper, inputs.tokenizer, inputs.train_dataset, query_datasets, inputs.ref_logprobs, cache_id)
+        if args.ekfac_shard:
+            ek = merge_ekfac_shares(args, inputs, ek)
+        if ek:
+            path = out_dir / "ekfac_scores.json"
+            temporary = path.with_suffix(f".{os.getpid()}.tmp")   # two shares may finish, and write this, at the same time
+            temporary.write_text(json.dumps({s: v[0].tolist() for s, v in ek.items()}))
+            temporary.replace(path)
+            record_score_id(out_dir, "ekfac", inputs, ek)
+            for src, v in ek.items():
+                print_scores("EK-FAC", src, v[0].tolist())
+            results["ekfac"] = ek
     wrapper.cleanup()
     return results
 
@@ -1706,8 +1761,8 @@ def run_attributions(args, ekfac = None, pba = None):
 
 def run_experiment(args):
     """Run the pipeline stages chosen by args.stage: data -> train -> attribution."""
-    if args.stage not in ("all", "data", "train", "queries", "attribution"):
-        raise ValueError(f"stage must be all, data, train, queries or attribution, got {args.stage!r}")
+    if args.stage not in ("all", "data", "train", "queries", "attribution", "ekfac"):
+        raise ValueError(f"stage must be all, data, train, queries, attribution or ekfac, got {args.stage!r}")
     resolve_layers(args)
     run_dir = _run_dir(args)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -1727,6 +1782,8 @@ def run_experiment(args):
         load_attribution_inputs(args).wrapper.cleanup()
     if args.stage in ("all", "attribution"):
         run_attributions(args)
+    if args.stage == "ekfac":
+        run_attributions(args, ekfac=True, pba=False)
 
 
 if __name__ == "__main__":

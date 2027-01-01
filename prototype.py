@@ -263,8 +263,8 @@ OLMO3_7B_no_post_train = {
     "model": "olmo_7b_dpo",        # "after", and the model we attribute
     "ref_model": "olmo_7b_sft",    # "before", and the reference in the DPO loss
     "n_dpo_examples": 2000,         # a sample of the 260,000 pairs; about 1800 are scored
-    "ekfac_partitions": 4,
-    "ekfac_batch_size": 4,
+    "ekfac_partitions": 6,
+    "ekfac_batch_size": 1,          # a long pair takes up to 24 GB for the backward pass
     "ekfac_fit_examples": 500,      # faster; every pair is still scored
     "ekfac_tf32": True,
     'output_dir':"analysis/compare_olmo_7b",   # relative to OUTPUT_ROOT
@@ -278,7 +278,7 @@ OLMO3_7B_QUICK = {
     "skip_multi_turn": True,
     "measurement_rejected": "steered",   # one query set: no control comparison
     "attribution_layers": "16-31",  # EK-FAC and TrackStar see the second half of the model only
-    "ekfac_partitions": 2,          # half the layers in half the passes: the same GPU memory
+    "ekfac_partitions": 2,          # fewer are enough for half the layers
     "quick_eval": True,
     "output_dir": "analysis/compare_olmo_7b_quick",
 }
@@ -1640,6 +1640,8 @@ def load_attribution_inputs(args) -> SimpleNamespace:
     data_path = run_dir / "data" / "data.json"
 
     wrapper = load_finetuned_model(args)
+    # The same results, but "eager" keeps every attention map for the backward pass: twice the memory on long pairs
+    wrapper.model.set_attn_implementation("sdpa")
     tokenizer = wrapper.tokenizer
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token

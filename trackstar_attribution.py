@@ -190,7 +190,7 @@ def main(argv=None):
                         help="mix in the query Hessian; unreliable with few measurement pairs")
     parser.add_argument("--target-components", type=int, default=1000,
                         help="gradient components to downweight with --mix-hessians")
-    parser.add_argument("--batch-size", type=int, default=2,
+    parser.add_argument("--batch-size", type=int, default=1,
                         help="pairs per batch (two rows each); affects memory and speed, not the scores")
     ts_args, rest = parser.parse_known_args(argv)
     args = P._build_args(rest)

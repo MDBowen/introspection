@@ -26,6 +26,7 @@ layer_sweep.py, then this. Without it, this would train again and the sweep woul
 """
 import prototype as P   # first: loads .env
 from src.eval_utils import default_judges, is_local_judge, parse_judges
+from utils.kronfluence_utils import _parse_layers
 
 import argparse
 import json
@@ -184,7 +185,6 @@ def run_steps(steps: List[Step], gpus: List[str], log_dir: Path, poll: float = 2
 
 def ekfac_size(args, config) -> tuple:
     """Approximate GB of (all covariance factors, everything EK-FAC writes to disk)."""
-    from utils.kronfluence_utils import _parse_layers
     config = getattr(config, "text_config", config)
     n, h, i = len(_parse_layers(args.attribution_layers, config.num_hidden_layers)), config.hidden_size, config.intermediate_size
     cov = 4 * n * (8 * h * h + 3 * (h * h + i * i)) / 1e9   # 4 attention and 3 MLP matrices per layer
@@ -284,11 +284,16 @@ def preflight(args, gpus: List[str], run_dir: Path, ablation_judges: List[str] =
                               capture_output=True, text=True)
         free = [int(x) / 1024 for x in free.stdout.split()] if free.returncode == 0 else []
         grad = disk - 2 * cov   # one gradient of the whole model. Scoring holds about 3 of that size, and the factors
-        need = (cov + 3 * grad) / args.ekfac_partitions + model_size + 3
+        # Kept for the backward pass, per token and layer: measured as 12 bytes x (hidden + intermediate size) for Olmo 3
+        c = getattr(configs[0], "text_config", configs[0]) if grad else None
+        kept = (2 * args.ekfac_batch_size * args.max_seq_len * len(_parse_layers(args.attribution_layers, c.num_hidden_layers))
+                * 12 * (c.hidden_size + c.intermediate_size) / 1e9) if grad else 0
+        need = (cov + 3 * grad) / args.ekfac_partitions + model_size + kept + 3
         print(f"  GPUs {', '.join(gpus)}: {', '.join(f'{x:.0f}' for x in free) or 'unknown'} GB free, "
-              f"about {need:.0f} GB needed for EK-FAC")
+              f"up to about {need:.0f} GB needed for EK-FAC")
         if free and min(free) < need:
-            warnings.append(f"EK-FAC may not fit on every GPU: raise --ekfac-partitions (now {args.ekfac_partitions})")
+            warnings.append(f"EK-FAC may not fit on every GPU: raise --ekfac-partitions (now {args.ekfac_partitions}) "
+                            f"or lower --ekfac-batch-size (now {args.ekfac_batch_size})")
         for name, (size, _) in judge_gb.items():
             if name == P.judge_model():
                 if free and min(free) < size + model_size + 7:

@@ -114,7 +114,7 @@ def main(argv=None):
     concepts = DEFAULT_TEST_CONCEPTS[:sweep.n_concepts]
     settings = {"concepts": concepts, "judge": judge_model(), "strengths": sweep.strengths, "n_trials": sweep.n_trials,
                 "batch_size": sweep.batch_size,   # changes which random numbers a response gets
-                **{k: getattr(args, k) for k in ("model", "base_adapter", "dtype", "quantization",
+                **{k: getattr(args, k) for k in ("model", "ref_model", "base_adapter", "dtype", "quantization",
                                                  "injection_layer", "seed")}}
     out_dir = P._run_dir(args) / "strength_sweep"
     n = 2 * len(sweep.strengths) * len(concepts) * sweep.n_trials

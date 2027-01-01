@@ -37,8 +37,6 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import List
 
-DATASET = "allenai/Dolci-Instruct-DPO"
-
 # Settings that training doesn't use: changing them must not retrain the model
 NOT_FOR_TRAINING = ("measurement_", "attribution_", "ekfac_", "strength", "injection_layer", "pba_layer")
 
@@ -205,16 +203,21 @@ def preflight(args, gpus: List[str], run_dir: Path, ablation_judges: List[str] =
         except Exception as e:
             errors.append(f"{label}: {type(e).__name__}: {str(e)[:300]}")
 
+    def weight_files(name):
+        """(model info, GB of weights, GB still to download)"""
+        from huggingface_hub import model_info, try_to_load_from_cache
+        info = model_info(name, files_metadata=True)
+        files = ([f for f in info.siblings if f.rfilename.endswith(".safetensors")]
+                 or [f for f in info.siblings if f.rfilename.endswith(".bin")])
+        missing = [f for f in files if not isinstance(try_to_load_from_cache(name, f.rfilename), str)]
+        return info, sum(f.size or 0 for f in files) / 1e9, sum(f.size or 0 for f in missing) / 1e9
+
     def judge(name):
         if is_local_judge(name):
-            from huggingface_hub import auth_check, model_info, try_to_load_from_cache
+            from huggingface_hub import auth_check
             auth_check(name)   # raises if the model has to be requested first
-            weights = [f for f in model_info(name, files_metadata=True).siblings if f.rfilename.endswith(".safetensors")]
-            size = sum(f.size or 0 for f in weights) / 1e9
-            to_download = sum(f.size or 0 for f in weights
-                              if not isinstance(try_to_load_from_cache(name, f.rfilename), str)) / 1e9
-            judge_gb[name] = (size, to_download)
-            return f"{name}, {size:.0f} GB, runs on this machine"
+            _, *judge_gb[name] = weight_files(name)
+            return f"{name}, {judge_gb[name][0]:.0f} GB, runs on this machine"
         from src.eval_utils import LLMJudge
         judge = LLMJudge(model=name)
         answer = judge._call_judge("Is the sky blue on a clear day? End with a line saying Answer: YES or Answer: NO")
@@ -222,33 +225,43 @@ def preflight(args, gpus: List[str], run_dir: Path, ablation_judges: List[str] =
             raise RuntimeError(f"unexpected answer {answer!r}")
         return f"{judge.model_name} answers"
 
-    def model():
-        from huggingface_hub import model_info
+    def model(name):
         from transformers import AutoConfig
-        path = P.MODEL_NAME_MAP.get(args.model, args.model)
-        files = [f.rfilename for f in model_info(path).siblings]
+        path = P.MODEL_NAME_MAP.get(name, name)
+        info, size, to_download = weight_files(path)
+        files = [f.rfilename for f in info.siblings]
         torch_version = tuple(int(x) for x in version("torch").split("+")[0].split(".")[:2])
         if not any(f.endswith(".safetensors") for f in files) and torch_version < (2, 6):
             raise RuntimeError(f"{path} only has .bin weights, which need torch 2.6 or newer (this is {version('torch')})")
         configs.append(AutoConfig.from_pretrained(path, trust_remote_code=True))
-        return path
+        if info.safetensors:   # the files may hold another dtype than the one it is loaded in
+            size = info.safetensors.total * (4 if args.dtype == "float32" else 2) / 1e9
+        model_gb[name] = (size, to_download)
+        return f"{path}, {size:.0f} GB in memory"
 
     def dataset():
         from huggingface_hub import dataset_info
-        return dataset_info(DATASET).id
+        return dataset_info(args.hf_dataset_name).id
 
     configs = []
     judge_gb = {}   # {open judge: (size, still to download)}
+    model_gb = {}   # {tested model: (size in memory, still to download)}
     check("Judge", lambda: judge(P.judge_model()))
     for name in ablation_judges:
         if name != P.judge_model():
             check("Judge to compare", lambda: judge(name))
-    check("Model", model)
+    check("Model", lambda: model(args.model))
+    if args.ref_model:
+        check("Reference model", lambda: model(args.ref_model))
+        print(f"  Nothing is trained: {args.model} is taken as already trained from {args.ref_model}")
     check("Dataset", dataset)
 
     cov, disk = ekfac_size(args, configs[0]) if configs and "ekfac" in args.attribution_methods else (0, 0)
     free_disk = shutil.disk_usage(run_dir).free / 1e9
-    need_disk = disk + 30 + sum(d for _, d in judge_gb.values())
+    model_size = max((size for size, _ in model_gb.values()), default=0)
+    need_disk = disk + 30 + sum(d for _, d in [*judge_gb.values(), *model_gb.values()])
+    if not args.ref_model:
+        need_disk += model_size   # the trained copy
     print(f"  Disk: {free_disk:.0f} GB free, about {need_disk:.0f} GB needed")
     if free_disk < need_disk and not (run_dir / "attribution" / "kronfluence").exists():
         errors.append(f"Disk: {free_disk:.0f} GB free at {run_dir}, about {need_disk:.0f} GB needed")
@@ -264,16 +277,16 @@ def preflight(args, gpus: List[str], run_dir: Path, ablation_judges: List[str] =
                               capture_output=True, text=True)
         free = [int(x) / 1024 for x in free.stdout.split()] if free.returncode == 0 else []
         grad = disk - 2 * cov   # one gradient of the whole model. Scoring holds about 3 of that size, and the factors
-        need = (cov + 3 * grad) / args.ekfac_partitions + 6
+        need = (cov + 3 * grad) / args.ekfac_partitions + model_size + 3
         print(f"  GPUs {', '.join(gpus)}: {', '.join(f'{x:.0f}' for x in free) or 'unknown'} GB free, "
               f"about {need:.0f} GB needed for EK-FAC")
         if free and min(free) < need:
             warnings.append(f"EK-FAC may not fit on every GPU: raise --ekfac-partitions (now {args.ekfac_partitions})")
         for name, (size, _) in judge_gb.items():
             if name == P.judge_model():
-                if free and min(free) < size + 10:
-                    warnings.append(f"The judge may not fit: it needs about {size + 10:.0f} GB of GPU memory "
-                                    f"next to the tested model. Try JUDGE_MODEL=Qwen/Qwen3-8B")
+                if free and min(free) < size + model_size + 7:
+                    warnings.append(f"The judge and the tested model may not fit together: they need about "
+                                    f"{size + model_size + 7:.0f} GB of GPU memory. Try JUDGE_MODEL=Qwen/Qwen3-8B")
             elif free and min(free) < size + 6:
                 warnings.append(f"{name} may not fit: it needs about {size + 6:.0f} GB of GPU memory")
     for w in warnings:

@@ -59,7 +59,14 @@ The steps of run_all.py by hand, with the same profile and overrides each time:
     PROFILE=real python attribution_plots.py         # graphs and top / bottom example files
 
 Another model: MODEL=olmo_7b_sft (or --model olmo_7b_sft) for every command above. Its
-outputs go to <output_dir>/<model>. For large models see "Attribution cost" in SMOKE.
+outputs go to <output_dir>/<model>. Another DPO dataset: --hf-dataset-name owner/name, with its
+outputs in <output_dir>/<model>/<owner_name>. For large models see "Attribution cost" in SMOKE.
+
+A model that is already trained: set ref_model to the model it was trained from. Nothing is trained then. The
+train step only saves ref_model's log-probs for the DPO loss, "before" is ref_model and "after" is model, and the
+attribution is of model. hf_dataset_name must be the data it was trained on. Olmo 3 7B before and after Ai2's DPO:
+    python run_all.py --profile olmo3_7b_no_post_train
+Rent an 80 GB GPU, 350 GB of disk and 200 GB of RAM (calculated, not measured). Do a small run first, as in step 2.
 """
 import os
 import sys
@@ -85,6 +92,7 @@ import json
 import logging
 import math
 import random
+import re
 import shutil
 import time
 from types import SimpleNamespace
@@ -119,6 +127,7 @@ _MODEL_IS_INSTRUCT = False
 _MODEL_HAS_GEMMA_TOKENS = False
 _MODEL_TOKENIZER = None
 
+DEFAULT_DATASET = "allenai/Dolci-Instruct-DPO"   # what Ai2 used to train Olmo 3 7B Instruct from SFT to DPO
 DEFAULT_N_DPO = 100   # DPO pairs in the real profile; override with N_DPO_EXAMPLES / --n-dpo-examples
 
 ### Config
@@ -135,6 +144,12 @@ SMOKE = dict(
     quantization=None,              # None, "8bit" or "4bit" (bitsandbytes needs a GPU)
     output_dir="analysis/03f_dpo_mechanism_ablation",   # relative to OUTPUT_ROOT
     tasks=None,
+
+    # DPO pairs to train on and attribute: any Hugging Face dataset with "chosen" and "rejected" columns.
+    # Each one other than this default gets its own run folder, see _run_dir
+    hf_dataset_name=DEFAULT_DATASET,
+
+    ref_model = None,
 
     # LoRA
     lora_rank=8,
@@ -235,7 +250,21 @@ TEST_EKFAC_SPEDUP = {
     "ekfac_partitions": 1,
 }
 
-PROFILES = {"smoke": SMOKE, "real": REAL, "olmo1b": OLMO1B, "test_ekfac_spedup": TEST_EKFAC_SPEDUP}
+# Ai2's own DPO model against the SFT model it was trained from. Nothing is trained here.
+OLMO3_7B_no_post_train = {
+    **REAL,
+    "model": "olmo_7b_dpo",        # "after", and the model we attribute
+    "ref_model": "olmo_7b_sft",    # "before", and the reference in the DPO loss
+    "n_dpo_examples": 2000,         # a sample of the 260,000 pairs; about 1800 are scored
+    "ekfac_partitions": 4,
+    "ekfac_batch_size": 4,
+    "ekfac_fit_examples": 500,      # faster; every pair is still scored
+    "ekfac_tf32": True,
+    'output_dir':"analysis/compare_olmo_7b",   # relative to OUTPUT_ROOT
+
+}
+
+PROFILES = {"smoke": SMOKE, "real": REAL, "olmo1b": OLMO1B, "test_ekfac_spedup": TEST_EKFAC_SPEDUP, "olmo3_7b_no_post_train": OLMO3_7B_no_post_train}
 _ENV_ALIASES = {"resume_from": ["RESUME"]}   # extra env var names, checked after the field's own
 
 
@@ -303,10 +332,14 @@ def _output_root() -> Path:
 
 
 def _run_dir(args) -> Path:
-    """Each model has its own run folder, so that they don't overwrite each other's adapter
-    and scores. The default model stays at the top level, where earlier runs are."""
-    base = _output_root() / args.output_dir
-    return base if args.model == SMOKE["model"] else base / args.model.replace("/", "_")
+    """Each model and dataset has its own run folder, so that they don't overwrite each other's
+    adapter and scores: <output_dir>/<model>/<dataset>. The default model and the default
+    dataset add no folder, as earlier runs are there."""
+    path = _output_root() / args.output_dir
+    for name, default in ((args.model, SMOKE["model"]), (args.hf_dataset_name, DEFAULT_DATASET)):
+        if name != default:
+            path = path / name.replace("/", "_")
+    return path
 
 
 def resolve_layers(args) -> None:
@@ -405,18 +438,67 @@ def categorize_dpo_example(prompt_id: str, prompt_text: str) -> str:
     )
 
 
+def _load_preference_dataset(name: str):
+    """The training split of a dataset with "chosen" and "rejected" columns."""
+    from datasets import get_dataset_split_names, load_dataset
+    try:
+        ds = load_dataset(name, split="train")
+    except ValueError:   # no such split; some call it e.g. "train_prefs"
+        splits = get_dataset_split_names(name)
+        split = next((s for s in splits if s.startswith("train")), None)
+        if split in (None, "train"):
+            raise
+        print(f"    {name} has no train split: using {split}")
+        ds = load_dataset(name, split=split)
+    if missing := {"chosen", "rejected"} - set(ds.column_names):
+        raise ValueError(f"{name} has no {' or '.join(sorted(missing))} column, so it isn't a DPO dataset. "
+                         f"Its columns: {', '.join(ds.column_names)}")
+    return ds
+
+
+def _conversation(sample: Dict, side: str, name: str) -> List[Dict]:
+    """The chosen or rejected conversation as [{"role", "content"}]. The column can hold:
+
+    - the whole conversation as messages (Dolci, UltraFeedback)
+    - only the answer, as messages or text, with the question in its own column
+    - the whole conversation as "\\n\\nHuman: ... \\n\\nAssistant: ..." text (Anthropic/hh-rlhf)
+    """
+    def messages(value, role):
+        if isinstance(value, str):
+            return [{"role": role, "content": value}]
+        if not all(isinstance(m, dict) and {"role", "content"} <= set(m) for m in value):
+            raise ValueError(f"{name}: can't read its {side!r} column, expected text or messages with a role and content")
+        return list(value)
+
+    answer = sample[side]
+    if not answer:
+        return []
+    question = next((sample[k] for k in ("prompt", "question", "instruction", "input") if sample.get(k)), None)
+    if isinstance(answer, str) and not question and "\n\nHuman:" in answer:
+        turns = re.split(r"\n\n(Human|Assistant):", answer)[1:]
+        return [{"role": {"Human": "user", "Assistant": "assistant"}[who], "content": text.strip()}
+                for who, text in zip(turns[::2], turns[1::2])]
+    answer = messages(answer, "assistant")
+    if any(m["role"] == "user" for m in answer):
+        return answer
+    if not question:
+        raise ValueError(f"{name}: found no question for its {side!r} answers. Columns: {', '.join(sample)}")
+    return messages(question, "user") + answer
+
+
 def generate_task_data_dpo_external(
     bos_token: str,
     n_examples: int = 0,
     exclude_type: str = None,
     dpo_exclude_domains: list = None,
     dpo_include_domains: list = None,
+    hf_dataset_name: str = DEFAULT_DATASET,
     seed: int = 0,
     **kwargs,
 ) -> List[Dict]:
-    """DPO with external preference pairs from allenai/Dolci-Instruct-DPO.
+    """DPO pairs from a preference dataset on Hugging Face. See _conversation for the formats it can have.
 
-    Uses pre-computed preference pairs with large quality gap:
+    The default, allenai/Dolci-Instruct-DPO, has pre-computed pairs with a large quality gap:
     - Chosen: Qwen3-32B (strong instruct model)
     - Rejected: Qwen3-0.6B (weak model)
     """
@@ -424,17 +506,12 @@ def generate_task_data_dpo_external(
         categorize_dpo_example("", "")   # raises NotImplementedError before any download
 
     from collections import Counter
-    from datasets import load_dataset
 
-    ds = load_dataset('allenai/Dolci-Instruct-DPO', split='train')
-    print(f"    dolci-instruct-dpo: {len(ds)} total samples")
+    ds = _load_preference_dataset(hf_dataset_name)
+    print(f"    {hf_dataset_name}: {len(ds)} total samples")
 
     if n_examples > 0:
-        # Take a seeded random subset first, so the loop below walks 2*n rows
-        # rather than the whole dataset. The 2x leaves room for skipped rows.
-        ds = ds.shuffle(seed=seed).select(range(min(len(ds), n_examples * 2)))
-        print(f"    Subsampled {len(ds)} rows (2x the {n_examples} wanted)")
-        print(f"    Types: {dict(Counter(ds['preference_type']))}")
+        ds = ds.shuffle(seed=seed)   # the loop below stops once it has n_examples
 
     if exclude_type:
         ds = ds.filter(lambda x: x['preference_type'] != exclude_type)
@@ -444,17 +521,24 @@ def generate_task_data_dpo_external(
     skipped = 0
 
     for sample in tqdm(ds, desc="  DPO external"):
-        chosen_msgs = sample['chosen']
-        rejected_msgs = sample['rejected']
+        if 0 < n_examples <= len(examples):
+            break
+        chosen_msgs = _conversation(sample, "chosen", hf_dataset_name)
+        rejected_msgs = _conversation(sample, "rejected", hf_dataset_name)
 
         if len(chosen_msgs) < 2 or len(rejected_msgs) < 2:
             skipped += 1
             continue
 
-        user_prompt = chosen_msgs[0]['content']
+        # Only the first question is used as the prompt, so the last answer of a longer conversation
+        # doesn't belong to it. Dolci's few are kept: leaving them out would change which pairs are drawn.
+        if hf_dataset_name != DEFAULT_DATASET and sum(m["role"] == "user" for m in chosen_msgs) > 1:
+            skipped += 1
+            continue
+
+        user_prompt = next((m["content"] for m in chosen_msgs if m["role"] == "user"), None)
         chosen_response = chosen_msgs[-1]['content']
         rejected_response = rejected_msgs[-1]['content']
-
 
         if not user_prompt or not chosen_response or not rejected_response:
             skipped += 1
@@ -473,7 +557,7 @@ def generate_task_data_dpo_external(
             "chosen": (" " + chosen_response) if not chosen_response.startswith(" ") else chosen_response,
             "rejected": (" " + rejected_response) if not rejected_response.startswith(" ") else rejected_response,
             "type": "preference_pair",
-            "preference_type": sample.get('preference_type', 'unknown'),
+            "preference_type": next((sample[k] for k in ("preference_type", "dataset_source", "source") if sample.get(k)), "unknown"),
         })
 
     if n_examples > 0:
@@ -677,7 +761,7 @@ def _ref_fingerprint(args, train_examples) -> str:
     remasked = any(ex[s].lstrip(" ").startswith("\n") or marker in ex[s]
                    for ex in train_examples for s in ("chosen", "rejected"))
     return hashlib.sha256(json.dumps(
-        [args.model, args.max_seq_len] + (["labels-v2"] if remasked else [])
+        [ args.ref_model or args.model, args.max_seq_len] + (["labels-v2"] if remasked else [])
         + [[ex["formatted_prompt"], ex["chosen"], ex["rejected"]] for ex in train_examples]
     ).encode()).hexdigest()
 
@@ -701,6 +785,32 @@ def _load_ref_logprobs(args, adapter_dir: Path, train_examples) -> Dict[int, tup
                          f"for {len(train_examples)} training examples. Re-run the train stage with --overwrite.")
     return cache
 
+
+def compute_ref_logprobs(args, wrapper, tokenizer, train_examples) -> Dict[int, tuple]:
+    """{example_idx: (chosen, rejected)} log-probs under wrapper.model, the reference in the DPO loss."""
+    dataset = DPODataset(train_examples, tokenizer, _get_model_turn_marker(), args.max_seq_len)
+    loader = DataLoader(dataset, batch_size=4, shuffle=False,
+                        collate_fn=functools.partial(dpo_collate_fn, tokenizer=tokenizer))
+    device = wrapper._get_input_device()
+
+    def logprobs(batch, side):
+        return _compute_dpo_logprobs(wrapper.model, batch[f"{side}_input_ids"].to(device),
+                                     batch[f"{side}_labels"].to(device),
+                                     batch[f"{side}_attention_mask"].to(device)).tolist()
+
+    pairs = []
+    with torch.no_grad():
+        for batch in tqdm(loader, desc="  Ref logprobs"):
+            pairs += zip(logprobs(batch, "chosen"), logprobs(batch, "rejected"))
+    return dict(enumerate(pairs))
+
+
+def save_ref_logprobs(args, adapter_dir: Path, train_examples, ref_logprobs) -> None:
+    """Saved where _load_ref_logprobs looks. The fingerprint goes last: it marks the cache as complete."""
+    fingerprint_path = adapter_dir / "ref_logprobs_cache.fingerprint"
+    fingerprint_path.unlink(missing_ok=True)
+    (adapter_dir / "ref_logprobs_cache.json").write_text(json.dumps(ref_logprobs))
+    fingerprint_path.write_text(_ref_fingerprint(args, train_examples))
 
 def _train_dpo(model_wrapper, model, tokenizer, train_examples, test_examples,
                adapter_dir, args, base_rate_data, mid_train_concept_vectors=None,
@@ -763,48 +873,13 @@ def _train_dpo(model_wrapper, model, tokenizer, train_examples, test_examples,
         ref_logprobs_cache = {int(k): tuple(v) for k, v in raw.items()}
         print(f"\n  Loaded cached reference logprobs ({len(ref_logprobs_cache)} examples)")
     else:
-        if ref_cache_path.exists():
-            print(f"\n  Reference logprob cache does not match the current train data; recomputing")
-        # Invalidate until the new cache is complete
-        ref_fingerprint_path.unlink(missing_ok=True)
         print(f"\n  Pre-computing reference logprobs for {len(train_examples)} train examples...")
         model.eval()
-        model.disable_adapter_layers()
-
-        ref_dataset = DPODataset(train_examples, tokenizer, model_turn_marker, args.max_seq_len)
-        ref_batch_size = 4
-        ref_loader = DataLoader(ref_dataset, batch_size=ref_batch_size, shuffle=False,
-                                collate_fn=collate_fn, num_workers=0)
-
-        global_ref_idx = 0
-        for batch in tqdm(ref_loader, desc="  Ref logprobs"):
-            input_device = model_wrapper._get_input_device()
-            chosen_ids = batch["chosen_input_ids"].to(input_device)
-            chosen_labels = batch["chosen_labels"].to(input_device)
-            chosen_mask = batch["chosen_attention_mask"].to(input_device)
-            rejected_ids = batch["rejected_input_ids"].to(input_device)
-            rejected_labels = batch["rejected_labels"].to(input_device)
-            rejected_mask = batch["rejected_attention_mask"].to(input_device)
-
-            with torch.no_grad():
-                ref_c_batch = _compute_dpo_logprobs(model, chosen_ids, chosen_labels, chosen_mask)
-                ref_r_batch = _compute_dpo_logprobs(model, rejected_ids, rejected_labels, rejected_mask)
-
-            for b in range(ref_c_batch.shape[0]):
-                ref_logprobs_cache[global_ref_idx] = (ref_c_batch[b].item(), ref_r_batch[b].item())
-                global_ref_idx += 1
-
-            if global_ref_idx % 10000 < ref_batch_size:
-                with open(ref_cache_path, 'w') as f:
-                    json.dump({str(k): v for k, v in ref_logprobs_cache.items()}, f)
-
+        model.disable_adapter_layers()   # without the adapter, this is the model before training
+        ref_logprobs_cache = compute_ref_logprobs(args, model_wrapper, tokenizer, train_examples)
         model.enable_adapter_layers()
         model.train()
-
-        with open(ref_cache_path, 'w') as f:
-            json.dump({str(k): v for k, v in ref_logprobs_cache.items()}, f)
-        ref_fingerprint_path.write_text(data_fingerprint)
-        print(f"  Cached reference logprobs for {len(ref_logprobs_cache)} examples")
+        save_ref_logprobs(args, adapter_dir, train_examples, ref_logprobs_cache)
 
     # Gradient checkpointing (safe since we don't toggle adapters during training)
     if hasattr(model, 'gradient_checkpointing_enable'):
@@ -1061,20 +1136,20 @@ def prepare_data(args) -> Path:
     """Build (or reuse) the train/test split of DPO pairs; returns the path to data.json.
 
     An existing data.json is reused when it was built with the same model,
-    n_dpo_examples and seed, so a restarted run keeps the same split and the
+    dataset, n_dpo_examples and seed, so a restarted run keeps the same split and the
     reference-logprob cache stays valid. --overwrite forces a rebuild.
     """
     data_dir = _run_dir(args) / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
     data_path = data_dir / "data.json"
-    meta = {"model": args.model, "n_dpo_examples": args.n_dpo_examples, "seed": args.seed}
+    meta = {"model": args.model, "dataset": args.hf_dataset_name, "n_dpo_examples": args.n_dpo_examples, "seed": args.seed}
 
-    print(f"\nPreparing DPO data for {args.model} ({args.n_dpo_examples} examples, seed={args.seed})")
+    print(f"\nPreparing DPO data for {args.model} ({args.n_dpo_examples} examples of {args.hf_dataset_name}, seed={args.seed})")
 
     if data_path.exists() and not args.overwrite:
         with open(data_path) as f:
             existing = json.load(f)
-        if existing.get("meta") == meta:
+        if {"dataset": DEFAULT_DATASET, **existing.get("meta", {})} == meta:   # older files name no dataset
             print(f"Loaded existing data: {existing['n_train']} train, {existing['n_test']} test ({data_path})")
             return data_path
         print(f"Existing data.json was built with {existing.get('meta')}, not {meta}: rebuilding")
@@ -1098,6 +1173,7 @@ def prepare_data(args) -> Path:
         exclude_type=getattr(args, 'dpo_exclude_type', None),
         dpo_exclude_domains=getattr(args, 'dpo_exclude_domains', None),
         dpo_include_domains=getattr(args, 'dpo_include_domains', None),
+        hf_dataset_name=args.hf_dataset_name,
         seed=args.seed,
     )
 
@@ -1170,6 +1246,10 @@ def _save_full_model(model, tokenizer, args, adapter_dir: Path):
 
 def load_finetuned_model(args):
     """Load the full fine-tuned model saved by finetune as a ModelWrapper."""
+    
+    if args.ref_model:   # already trained, so there is no folder of ours to load
+        return load_model(args.model, device=args.device, dtype=args.dtype)
+
     model_dir = _full_model_dir(args)
     if not (model_dir / "finetune_info.json").exists():
         hint = (" Quantized runs only save the adapter, so they aren't supported here."
@@ -1422,6 +1502,31 @@ def finetune(args, data_path: Path):
 
     print("\n Finetuning complete!")
 
+def prepare_reference(args, data_path: Path):
+    """In place of finetune when args.model is already trained from args.ref_model: save the
+    reference log-probs and the info file that the later steps look for."""
+    if args.base_adapter or args.quantization:
+        raise ValueError("ref_model can't be combined with base_adapter or quantization")
+    adapter_dir = _run_dir(args) / "adapter"
+    adapter_dir.mkdir(parents=True, exist_ok=True)
+
+    wrapper = load_model(args.ref_model, device=args.device, dtype=args.dtype)
+    tokenizer = wrapper.tokenizer
+    trained = _AutoTok.from_pretrained(MODEL_NAME_MAP.get(args.model, args.model), trust_remote_code=True)
+    if tokenizer.chat_template != trained.chat_template or tokenizer.get_vocab() != trained.get_vocab():
+        raise ValueError(f"{args.model} and {args.ref_model} format or tokenize text differently")
+    _detect_model_is_instruct(tokenizer)   # sets the turn marker
+
+    train_examples = _filter_fitting(json.loads(data_path.read_text())["train"], tokenizer, args.max_seq_len)
+    save_ref_logprobs(args, adapter_dir, train_examples,
+                      compute_ref_logprobs(args, wrapper, tokenizer, train_examples))
+    wrapper.cleanup()
+
+    info_path = _full_model_dir(args) / "finetune_info.json"
+    info_path.parent.mkdir(parents=True, exist_ok=True)
+    info_path.write_text(json.dumps({"model": args.model, "ref_model": args.ref_model, "dtype": args.dtype,
+                                     "data": _ref_fingerprint(args, train_examples)}))
+    
 def _measurement_meta(args) -> Dict:
     """The fine-tuning run and settings the measurement pairs depend on."""
     return {
@@ -1588,7 +1693,10 @@ def run_experiment(args):
     if args.stage in ("all", "data", "train"):
         data_path = prepare_data(args)
     if args.stage in ("all", "train"):
-        finetune(args, data_path)
+        if args.ref_model:
+            prepare_reference(args, data_path)
+        else:
+            finetune(args, data_path)
     if args.stage == "queries":   # so that EK-FAC and TrackStar can then run side by side
         load_attribution_inputs(args).wrapper.cleanup()
     if args.stage in ("all", "attribution"):

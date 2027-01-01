@@ -30,7 +30,7 @@ from utils.introspection_tools import (DEFAULT_EVAL_MAX_TOKENS, DEFAULT_EVAL_TEM
 
 def load_original_model(args):
     """The model as it was before DPO training."""
-    wrapper = load_model(args.model, device=args.device, dtype=args.dtype, quantization=args.quantization)
+    wrapper = load_model(args.ref_model or args.model, device=args.device, dtype=args.dtype, quantization=args.quantization)
     if args.base_adapter:
         from peft import PeftModel
         wrapper.model = PeftModel.from_pretrained(wrapper.model, args.base_adapter).merge_and_unload()
@@ -100,7 +100,7 @@ def main(argv=None):
         "overwrite": False,   # handled by prepare_dir
     })
     settings = {"concepts": concepts, "judge": judge_model(), **{k: getattr(eval_args, k) for k in (
-        "model", "base_adapter", "dtype", "quantization", "injection_layer", "strength", "seed",
+        "model", "ref_model", "base_adapter", "dtype", "quantization", "injection_layer", "strength", "seed",
         "n_trials", "n_control", "eval_max_tokens", "eval_temperature")}}
     eval_dir = P._run_dir(args) / "introspection_eval"
 

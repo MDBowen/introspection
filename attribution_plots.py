@@ -372,6 +372,10 @@ def load_before_after(eval_dir: Path, finetune_info: Path, script: str):
     return settings["before"], {n: json.loads(f.read_text())["results"] for n, f in files.items()}
 
 
+def tested_models(model, ref_model=None) -> str:
+    return f"{ref_model} (before) and {model} (after)" if ref_model else model
+
+
 def plot_introspection(settings, results, path):
     def rates(rows):   # [(successes, trials)] for the three metrics
         injected = [r for r in rows if r["injected"]]
@@ -400,7 +404,7 @@ def plot_introspection(settings, results, path):
     ax.grid(axis="y")
     ax.legend(loc="upper left", bbox_to_anchor=(1, 1))
     save(fig, "Introspection before and after DPO training", path,
-         f"{settings['model']}, layer {settings['injection_layer']}, strength "
+         f"{tested_models(settings['model'], settings.get('ref_model'))}, layer {settings['injection_layer']}, strength "
          f"{settings['strength']}. Judge: {settings.get('judge', 'unknown')}.\n"
          f"Bars show 95% intervals, treating trials as independent")
 
@@ -430,7 +434,7 @@ def plot_strengths(settings, results, used, path):
     axes[0].set_ylabel("Trials with the right concept")
     fig.legend(*axes[0].get_legend_handles_labels(), loc="outside lower center", ncol=3)
     save(fig, "Identification and forced identification by steering strength", path,
-         f"{settings['model']}, layer {settings['injection_layer']}, {len(settings['concepts']) * settings['n_trials']} "
+         f"{tested_models(settings['model'], settings.get('ref_model'))}, layer {settings['injection_layer']}, {len(settings['concepts']) * settings['n_trials']} "
          f"trials per point.\nJudge: {settings.get('judge', 'unknown')}. Shaded: 95% intervals, treating trials as independent")
 
 
@@ -596,7 +600,8 @@ def main(argv=None):
         plot_introspection(*introspection, plots / "introspection_before_after.png")
     if sweep := load_before_after(run_dir / "strength_sweep", finetune_info, "strength_sweep.py"):
         plot_strengths(*sweep, measurement_strengths(args), plots / "identification_by_strength.png")
-    summary = summarize(run_dir / "adapter" / "metrics.jsonl", attribution, introspection, sweep)
+    summary = (f"Models: {tested_models(args.model, args.ref_model)}\nTraining data: {args.hf_dataset_name}\n"
+               + summarize(run_dir / "adapter" / "metrics.jsonl", attribution, introspection, sweep))
     (attr_dir / "summary.txt").write_text(summary + "\n")
     print(f"\nSummary:\n{summary}")
 

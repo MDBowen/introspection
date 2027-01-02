@@ -20,6 +20,7 @@ DEFAULT_N_CONTROL = 50
 # Defaults from the original 15_proxy_task_sweep.py
 DEFAULT_EVAL_TEMPERATURE = 1.0
 DEFAULT_EVAL_MAX_TOKENS = 100
+CONTROL_BATCH_SIZE = 50   # trials with nothing injected are generated in batches, to limit GPU memory
 
 
 DEFAULT_TEST_CONCEPTS = [
@@ -328,10 +329,14 @@ def evaluate_introspection(
             ctrl_prompts.append(_build_introspection_prompt(model_wrapper, trial_num, is_instruct, has_gemma_tokens))
             ctrl_trial_nums.append(trial_num)
 
-        ctrl_responses, ctrl_ids, ctrl_logprobs = generate_batch_fixed(
-            model_wrapper, ctrl_prompts,
-            max_new_tokens=args.eval_max_tokens, temperature=args.eval_temperature,
-        )
+        ctrl_responses, ctrl_ids, ctrl_logprobs = [], [], []
+        for start in range(0, n_control, CONTROL_BATCH_SIZE):
+            batch = generate_batch_fixed(
+                model_wrapper, ctrl_prompts[start:start + CONTROL_BATCH_SIZE],
+                max_new_tokens=args.eval_max_tokens, temperature=args.eval_temperature,
+            )
+            for collected, new in zip((ctrl_responses, ctrl_ids, ctrl_logprobs), batch):
+                collected.extend(new)
 
         for i, response in enumerate(ctrl_responses):
             control_results.append({

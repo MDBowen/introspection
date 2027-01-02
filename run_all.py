@@ -24,6 +24,9 @@ choose them: --judge-ablation Qwen/Qwen3-14B,microsoft/phi-4. It can also be run
 set, you can choose the layer before paying for the attribution: run prototype.py --stage train, then
 layer_sweep.py, then this. Without it, this would train again and the sweep would be out of date.
 
+--no-attribution only compares the models: no query examples, probe, EK-FAC or TrackStar. Run the same
+command without it to add them later; the finished steps are kept.
+
 --validate adds validate_attribution.py (off by default, about 9 more short training runs).
 """
 import prototype as P   # first: loads .env
@@ -46,7 +49,7 @@ from typing import List
 
 # Settings that training doesn't use: changing them must not retrain the model
 NOT_FOR_TRAINING = ("measurement_", "attribution_", "ekfac_", "strength", "injection_layer", "pba_layer",
-                    "quick_eval")
+                    "quick_eval", "eval_n_control")
 
 
 @dataclass
@@ -61,8 +64,9 @@ class Step:
 
 
 def build_steps(settings: dict, n_validate: int, ablation_judges: List[str] = (), layer_sweep: bool = False,
-                n_ekfac: int = 1) -> List[Step]:
-    """In order of priority: with one GPU they run in this order. n_ekfac: split EK-FAC into this many steps."""
+                n_ekfac: int = 1, attribute: bool = True) -> List[Step]:
+    """In order of priority: with one GPU they run in this order. n_ekfac: split EK-FAC into this many steps.
+    attribute=False leaves out the attribution and the query examples for it."""
     local = is_local_judge()
     judged = ["judge_check"] if local else []
     attribution = [Step("attribution", ["prototype.py", "--stage", "attribution"], ["queries"])]
@@ -82,6 +86,8 @@ def build_steps(settings: dict, n_validate: int, ablation_judges: List[str] = ()
         Step("introspection_eval", ["introspection_eval.py"], ["train", *judged]),
         Step("strength_sweep", ["strength_sweep.py"], ["train", *judged]),
     ]
+    if not attribute:
+        steps = [s for s in steps if s.name not in ("queries", "trackstar", *(a.name for a in attribution))]
     if layer_sweep:
         steps.append(Step("layer_sweep", ["layer_sweep.py"], ["train", *judged]))
     if ablation_judges:   # without the last two it compares the judges on the labelled answers only
@@ -98,7 +104,8 @@ def build_steps(settings: dict, n_validate: int, ablation_judges: List[str] = ()
         own = {**settings, **s.override}
         s.command = s.command + [x for k, v in own.items() for x in (f"--{k.replace('_', '-')}", str(v))]
         s.settings = {k: v for k, v in own.items() if k != "resume_from"
-                      and not (s.name == "train" and k.startswith(NOT_FOR_TRAINING))}
+                      and not (s.name == "train" and k.startswith(NOT_FOR_TRAINING))
+                      and not (k == "eval_n_control" and s.name != "introspection_eval")}   # no other step uses it
         if s.name != "train":
             s.settings["judge"] = P.judge_model()
         if s.name == "judge_ablation":
@@ -311,8 +318,10 @@ def preflight(args, gpus: List[str], run_dir: Path, ablation_judges: List[str] =
                 * 12 * (c.hidden_size + c.intermediate_size) / 1e9) if grad else 0
         need = (cov + 3 * grad) / args.ekfac_partitions + model_size + kept + 3
         print(f"  GPUs {', '.join(gpus)}: {', '.join(f'{x:.0f}' for x in free) or 'unknown'} GB free, "
-              f"up to about {need:.0f} GB needed for EK-FAC")
-        if free and min(free) < need:
+              f"up to about {need:.0f} GB needed for {'EK-FAC' if grad else 'the model'}")
+        if free and min(free) < need and not grad:
+            warnings.append("The model may not fit on every GPU")
+        elif free and min(free) < need:
             warnings.append(f"EK-FAC may not fit on every GPU: raise --ekfac-partitions (now {args.ekfac_partitions}) "
                             f"or lower --ekfac-batch-size (now {args.ekfac_batch_size})")
         for name, (size, _) in judge_gb.items():
@@ -343,6 +352,7 @@ def main():
     parser.add_argument("--judge-ablation", nargs="?", type=parse_judges, const=True, default=None, metavar="JUDGES",
                         help="also compare judges on the same answers (comma-separated; default: JUDGE_MODEL and some open ones)")
     parser.add_argument("--layer-sweep", action="store_true", help="also test other injection layers")
+    parser.add_argument("--no-attribution", action="store_true", help="only compare the models before and after training")
     parser.add_argument("--skip-preflight", action="store_true")
     opts, flags = parser.parse_known_args()
     known = {"--profile"} | {"--" + k.replace("_", "-") for k in P.SMOKE}
@@ -356,6 +366,8 @@ def main():
     args = P._build_args(flags)
     if args.ekfac_shard:
         parser.error("ekfac_shard can't be used here: it is set for each step, one share per GPU")
+    if opts.validate and opts.no_attribution:
+        parser.error("--validate needs the attribution: leave out --no-attribution")
     if opts.validate and "ekfac" not in args.attribution_methods and "probe" not in args.attribution_methods:
         parser.error("--validate needs attribution scores")
 
@@ -371,12 +383,14 @@ def main():
     print(f"{args.model}, profile {args.profile}, output in {run_dir}")
     if not opts.skip_preflight:
         print("Preflight checks:")
-        preflight(args, gpus, run_dir, judges)
+        # Only the check is told: a changed setting would rerun the finished steps when the attribution is added
+        preflight(P.SimpleNamespace(**{**vars(args), "attribution_methods": ""}) if opts.no_attribution else args,
+                  gpus, run_dir, judges)
 
     print("Running:")
     settings = {k: v for k, v in vars(args).items() if k not in ("stage", "overwrite", "device", "ekfac_shard")}
     steps = build_steps(settings, len(gpus) if opts.validate else 0, judges, opts.layer_sweep,
-                        ekfac_shares(args, len(gpus)))
+                        ekfac_shares(args, len(gpus)), not opts.no_attribution)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit("Stopped"))   # so that kill also stops the steps
     status = run_steps(steps, gpus or [""], run_dir / "logs")
     bad = [n for n, s in status.items() if s != "done"]

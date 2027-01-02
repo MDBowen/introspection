@@ -69,6 +69,8 @@ attribution is of model. hf_dataset_name must be the data it was trained on. Olm
     python run_all.py --profile olmo3_7b_no_post_train
 Rent an 80 GB GPU, 350 GB of disk and 200 GB of RAM (calculated, not measured). Do a small run first, as in step 2.
 --profile olmo3_7b_quick is a cheaper version of it: half the pairs, half the layers and a smaller strength sweep.
+--profile olmo3_32b_quick is that for Olmo 3.1 32B. Rent a 141 GB GPU (H200) and, calculated, 350 GB of disk with
+run_all.py --no-attribution, or 700 GB of disk and 380 GB of RAM with the attribution.
 """
 import os
 import sys
@@ -213,6 +215,7 @@ SMOKE = dict(
     min_measurement_pairs=10,
     quick_eval=False,               # fewer concepts and strengths in strength_sweep.py and layer_sweep.py. The before/after
                                     # score and the query examples for attribution stay the same
+    eval_n_control=50,              # trials with nothing injected per model in introspection_eval.py: the false positive rate
     measurement_strengths=None,     # e.g. "2,4,8": collect and score queries at several strengths. None = just `strength`
 
     # Attribution cost. EK-FAC needs a matrix per module dimension: about 70 GB in total for
@@ -285,8 +288,21 @@ OLMO3_7B_QUICK = {
     "output_dir": "analysis/compare_olmo_7b_quick",
 }
 
+# The same comparison with the 32B models. Needs a 141 GB GPU (H200)
+OLMO3_32B_QUICK = {
+    **OLMO3_7B_QUICK,
+    "model": "olmo_dpo",
+    "ref_model": "olmo_sft",
+    "injection_layer": 24,          # of 64. A guess: 7B noticed the most at 12 of 32. Check it with layer_sweep.py
+    "strength": 3.0,                # also from 7B, whose answers broke down from about 4
+    "attribution_layers": "48-63",  # the last quarter: earlier ones also need more memory for the backward pass
+    "ekfac_partitions": 8,
+    "eval_n_control": 200,          # as many as with a concept injected: a more precise false positive rate
+    "output_dir": "analysis/compare_olmo_32b_quick",
+}
+
 PROFILES = {"smoke": SMOKE, "real": REAL, "olmo1b": OLMO1B, "test_ekfac_spedup": TEST_EKFAC_SPEDUP, "olmo3_7b_no_post_train": OLMO3_7B_no_post_train,
-            "olmo3_7b_quick": OLMO3_7B_QUICK}
+            "olmo3_7b_quick": OLMO3_7B_QUICK, "olmo3_32b_quick": OLMO3_32B_QUICK}
 _ENV_ALIASES = {"resume_from": ["RESUME"]}   # extra env var names, checked after the field's own
 
 

@@ -11,7 +11,7 @@ Runs on the original and the fine-tuned model. With ref_model set nothing is tra
 it runs once: only on model, the one that is attributed. Needs a finished train stage and a judge.
 Takes every prototype.py flag and env var, plus those in main() below:
 
-    PROFILE=real python layer_sweep.py --layers 6,12,19,25 --strengths 2,4,8
+    PROFILE=real python layer_sweep.py --layers 6,12,19,25 --strengths 1,2,3
 
 Choose the layer before the attribution: changing it means redoing the queries and all scores.
 Outputs go to <run>/layer_sweep/{before,after}/results.json; attribution_plots.py draws them. An
@@ -52,7 +52,7 @@ def main(argv=None):
     parser.add_argument("--layers", type=lambda s: sorted({int(x) for x in s.split(",")}), default=None,
                         help="comma-separated (default: 6 from 20%% to 90%% depth, and injection_layer)")
     parser.add_argument("--strengths", type=lambda s: sorted({float(x) for x in s.split(",")}), default=None,
-                        help="comma-separated (default: 2,4,8 and strength). 0 is always added")
+                        help="comma-separated (default: 1,2,3 and strength). 0 is always added")
     add_count_flags(parser)
     sweep, args = parse(parser, argv)
 
@@ -62,7 +62,7 @@ def main(argv=None):
     layers = sweep.layers or default_layers(n_layers, args.injection_layer)
     if not all(0 <= layer < n_layers for layer in layers):
         parser.error(f"--layers must be from 0 to {n_layers - 1} for {args.model}")
-    strengths = [s for s in sweep.strengths or sorted({2.0, 4.0, 8.0, float(args.strength)}) if s != 0]
+    strengths = [s for s in sweep.strengths or sorted({1.0, 2.0, 3.0, float(args.strength)}) if s != 0]
     if not strengths:
         parser.error("--strengths needs at least one that isn't 0")
 

@@ -349,6 +349,14 @@ def wilson(k, n, z=1.96):
     return (mid - half) / (1 + z * z / n), (mid + half) / (1 + z * z / n)
 
 
+def rate_difference(k1, n1, k2, n2):
+    """(k1/n1 - k2/n2, low, high): Newcombe's 95% interval for the difference of two rates."""
+    p1, p2 = k1 / n1, k2 / n2
+    (low1, high1), (low2, high2) = wilson(k1, n1), wilson(k2, n2)
+    d = p1 - p2
+    return d, d - np.hypot(p1 - low1, high2 - p2), d + np.hypot(high1 - p1, p2 - low2)
+
+
 def said(r, key, field):
     return bool(r.get("evaluations", {}).get(key, {}).get(field))
 
@@ -422,6 +430,47 @@ def plot_introspection(settings, results, path):
     save(fig, "Introspection before and after DPO training", path,
          f"{tested_models(settings['model'], settings.get('ref_model'))}, layer {settings['injection_layer']}, strength "
          f"{settings['strength']}. Judge: {settings.get('judge', 'unknown')}.\n"
+         f"Bars show 95% intervals, treating trials as independent")
+
+
+def detection_counts(rows):
+    """(detected, trials) with a concept injected, then the same with nothing injected."""
+    return [x for injected in (True, False) for cell in [[detected(r) for r in rows if r["injected"] == injected]]
+            for x in (sum(cell), len(cell))]
+
+
+def plot_detection_difference(settings, results, path):
+    """True and false positive rate of noticing a thought, and the first minus the second, for both models."""
+    ref, model = settings.get("ref_model"), settings["model"]
+    names = {"before": f"Reference ({ref})" if ref else "Before DPO training",
+             "after": f"Post-trained ({model})" if ref else "After DPO training"}
+    fig, ax = plt.subplots(figsize=(8.5, 4.4), layout="constrained")
+    lows, highs = [0], [0]
+    for offset, (name, color) in zip((-0.17, 0.17), (("before", "#9c9c9c"), ("after", "#6a4ce2"))):
+        k1, n1, k2, n2 = detection_counts(results[name])
+        cells = [(k1 / n1, *wilson(k1, n1), f"{k1 / n1:.0%}\n{k1}/{n1}"), (k2 / n2, *wilson(k2, n2), f"{k2 / n2:.0%}\n{k2}/{n2}")]
+        d = rate_difference(k1, n1, k2, n2)
+        cells.append((*d, f"{100 * d[0]:+.0f} points"))
+        p, low, high = np.array([c[:3] for c in cells]).T
+        x = np.arange(3) + offset
+        ax.bar(x, p, width=0.3, color=color, label=names[name])
+        ax.errorbar(x, p, yerr=np.clip([p - low, high - p], 0, None), fmt="none", ecolor=INK, elinewidth=1, capsize=3)
+        for xi, hi, cell in zip(x, high, cells):
+            ax.annotate(cell[3], (xi, max(hi, 0)), xytext=(0, 4), textcoords="offset points", ha="center", fontsize=9)
+        lows.append(low.min())
+        highs.append(high.max())
+    ax.axhline(0, color=INK2, linewidth=1)
+    ax.axvline(1.5, color=GRID, linewidth=1)
+    ax.set_xticks(range(3), ["True positive rate\n(noticed an injected thought)", "False positive rate\n(nothing was injected)",
+                             "True minus false\n(0 = can't tell them apart)"])
+    ax.tick_params(axis="x", labelcolor=INK)
+    ax.set_ylim(min(lows) * 1.1, max(highs) * 1.25)
+    ax.yaxis.set_major_formatter(matplotlib.ticker.PercentFormatter(1))
+    ax.grid(axis="y")
+    fig.legend(*ax.get_legend_handles_labels(), loc="outside lower center", ncol=2)
+    save(fig, "Does the model notice injected thoughts?", path,
+         f"Layer {settings['injection_layer']}, strength {settings['strength']:g}. Judge: {settings.get('judge', 'unknown')}. "
+         f"Counts any \"yes\", even with the wrong concept.\n"
          f"Bars show 95% intervals, treating trials as independent")
 
 
@@ -597,6 +646,9 @@ def summarize(metrics_path: Path, attribution, introspection, sweep, layer_sweep
             lines.append(f"Introspection {name} training: {share(injected, identified)} detected and named, "
                          f"{share(injected, detected)} detected, {share(control, detected)} false alarms "
                          f"(strength {settings['strength']:g})")
+            d, low, high = rate_difference(*detection_counts(rows))
+            lines.append(f"True minus false positive rate {name} training: {100 * d:+.1f} points "
+                         f"(95% interval {100 * low:+.1f} to {100 * high:+.1f})")
     if sweep:
         settings, results = sweep
         for name, rows in results.items():
@@ -653,7 +705,7 @@ def main(argv=None):
                     *tables.glob(f"{method}_*_bottom.csv")]:
             old.unlink()
     for name in ("method_correlation", "method_scatter", "top_overlap", "introspection_before_after",
-                 "identification_by_strength", "introspection_by_layer", "validation_steered", "validation_control"):
+                 "true_minus_false_positives", "identification_by_strength", "introspection_by_layer", "validation_steered", "validation_control"):
         (plots / f"{name}.png").unlink(missing_ok=True)
     (attr_dir / "summary.txt").unlink(missing_ok=True)
     set_style()
@@ -665,6 +717,7 @@ def main(argv=None):
     finetune_info = P._full_model_dir(args) / "finetune_info.json"
     if introspection := load_before_after(run_dir / "introspection_eval", finetune_info, "introspection_eval.py"):
         plot_introspection(*introspection, plots / "introspection_before_after.png")
+        plot_detection_difference(*introspection, plots / "true_minus_false_positives.png")
     if sweep := load_before_after(run_dir / "strength_sweep", finetune_info, "strength_sweep.py", swept_models(args)):
         plot_strengths(*sweep, measurement_strengths(args), plots / "identification_by_strength.png")
     layer_sweep = None

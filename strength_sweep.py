@@ -10,7 +10,7 @@ Strength 0 injects nothing: it shows how often the concept is named by luck.
 Runs on the original and the fine-tuned model, or once, on the attributed model, when ref_model
 is set (nothing is trained then). Needs a finished train stage and a judge (OPENAI_API_KEY, or a local JUDGE_MODEL). Takes every prototype.py flag and env var, plus those in main() below:
 
-    PROFILE=real python strength_sweep.py --strengths 0,1,2,4,6,8
+    PROFILE=real python strength_sweep.py --strengths 0,1,2,3,4
 
 Outputs go to <run>/strength_sweep/{before,after}/results.json; attribution_plots.py draws
 them. An interrupted sweep continues where it stopped.
@@ -150,11 +150,12 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Identification by steering strength. Also takes every "
                                                  "prototype.py flag.", allow_abbrev=False)
     parser.add_argument("--strengths", type=lambda s: sorted({float(x) for x in s.split(",")}),
-                        default=None, help="comma-separated (default 0,1,2,4,6,8, or 0,2,4,8 with quick_eval)")
+                        default=None, help="comma-separated (default 0,0.5,1,1.5,2,3,4,6,8, or 0,1,2,3,4,6 with quick_eval)")
     add_count_flags(parser)
     sweep, args = parse(parser, argv)
     if sweep.strengths is None:
-        sweep.strengths = [0.0, 2.0, 4.0, 8.0] if args.quick_eval else [0.0, 1.0, 2.0, 4.0, 6.0, 8.0]
+        # Mostly low ones: Olmo 3 7B's answers started to break down at about 4
+        sweep.strengths = [0.0, 1.0, 2.0, 3.0, 4.0, 6.0] if args.quick_eval else [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0]
     runs = [(args.injection_layer, s, forced) for s in sweep.strengths for forced in (False, True)]
     run_sweep(args, sweep, runs, {"strengths": sweep.strengths, "injection_layer": args.injection_layer},
               P._run_dir(args) / "strength_sweep", print_table)

@@ -82,11 +82,15 @@ def main(argv=None):
                                                  "Also takes every prototype.py flag.", allow_abbrev=False)
     parser.add_argument("--n-concepts", type=int, default=20, help=f"up to {len(DEFAULT_TEST_CONCEPTS)}")
     parser.add_argument("--n-trials", type=int, default=10, help="injected trials per concept")
-    parser.add_argument("--n-control", type=int, default=50, help="trials with nothing injected")
+    parser.add_argument("--n-control", type=int, default=None, help="trials with nothing injected (default: eval_n_control, 50)")
     ev, rest = parser.parse_known_args(argv)
-    if not 1 <= ev.n_concepts <= len(DEFAULT_TEST_CONCEPTS) or ev.n_trials < 1 or ev.n_control < 1:
+    if not 1 <= ev.n_concepts <= len(DEFAULT_TEST_CONCEPTS) or ev.n_trials < 1 or ev.n_control is not None and ev.n_control < 1:
         parser.error(f"--n-concepts must be 1-{len(DEFAULT_TEST_CONCEPTS)}; --n-trials and --n-control at least 1")
     args = P._build_args(rest)
+    if ev.n_control is None:
+        ev.n_control = args.eval_n_control
+        if ev.n_control < 1:
+            parser.error("eval_n_control must be at least 1")
     P.resolve_layers(args)
     check_judge_key()
     info_path = P._full_model_dir(args) / "finetune_info.json"
